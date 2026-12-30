@@ -1,0 +1,12 @@
+[package]
+name = "lumawin"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight native Windows 11 System Tray live wallpaper engine & full display controller (DDC/CI, HDR, Refresh Rate, Color LUT, Fluent 2 Airy Glass)"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
