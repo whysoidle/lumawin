@@ -59,10 +59,10 @@ fn main() {
     if target_env == "gnu" {
         println!("cargo:rustc-link-arg=-static");
         if env::var("CARGO_CFG_TARGET_ABI").as_deref() == Ok("llvm") {
-            println!("cargo:rustc-link-arg=-l:libc++.a");
-            println!("cargo:rustc-link-arg=-l:libunwind.a");
+            println!("cargo:rustc-link-lib=c++");
+            println!("cargo:rustc-link-lib=unwind");
         } else {
-            println!("cargo:rustc-link-arg=-l:libstdc++.a");
+            println!("cargo:rustc-link-lib=stdc++");
         }
     }
 
