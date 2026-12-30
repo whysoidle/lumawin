@@ -15,13 +15,15 @@ use std::mem::{size_of, zeroed};
 use std::path::Path;
 
 use windows::Win32::Devices::Display::{
-    DISPLAY_BRIGHTNESS, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO,
+    DISPLAY_BRIGHTNESS, DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
+    DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
-    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
-    DISPLAYPOLICY_AC, DISPLAYPOLICY_DC, DestroyPhysicalMonitors, DisplayConfigGetDeviceInfo,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DISPLAYPOLICY_AC,
+    DISPLAYPOLICY_DC, DestroyPhysicalMonitors, DisplayConfigGetDeviceInfo,
     DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes,
     GetNumberOfPhysicalMonitorsFromHMONITOR, GetPhysicalMonitorsFromHMONITOR,
     GetVCPFeatureAndVCPFeatureReply, IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS,
@@ -29,8 +31,9 @@ use windows::Win32::Devices::Display::{
     QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, SetVCPFeature,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, LUID, POINT, RECT,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LPARAM, LUID, POINT, RECT,
 };
+use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows::Win32::Graphics::Gdi::{
     CDS_NORESET, CDS_SET_PRIMARY, CDS_TEST, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW,
     CreateDCW, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP,
@@ -65,6 +68,7 @@ use crate::engine::{DisplayBackend, PhysicalDisplay, WallpaperSpec};
 use crate::lut::GammaRamp;
 use crate::win_wallpaper::WallpaperManager;
 
+const RUN_COMMAND_LIMIT: usize = 260;
 const GENERIC_READ_FLAG: u32 = 0x8000_0000;
 const GENERIC_WRITE_FLAG: u32 = 0x4000_0000;
 const ERROR_FILE_NOT_FOUND_CODE: u32 = 2;
@@ -118,7 +122,35 @@ struct ColorInfoV2 {
     bits: u32,
     active_mode: u32,
 }
-const _: () = assert!(size_of::<ColorInfoV2>() == 36);
+// windows 0.61 lacks the 24H2 packet types. Check the common layouts against
+// the SDK bindings and use the newer packet only when the query succeeds.
+const GET_ADVANCED_COLOR_INFO_2: DISPLAYCONFIG_DEVICE_INFO_TYPE =
+    DISPLAYCONFIG_DEVICE_INFO_TYPE(15);
+const SET_HDR_STATE: DISPLAYCONFIG_DEVICE_INFO_TYPE = DISPLAYCONFIG_DEVICE_INFO_TYPE(16);
+const _: () = {
+    assert!(size_of::<ColorInfoV2>() == 36);
+    assert!(size_of::<ColorInfoV1>() == size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>());
+    assert!(size_of::<SetColorState>() == size_of::<DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>());
+};
+
+fn hdr_state(flags: u32, active_mode: Option<u32>) -> (bool, bool) {
+    const POLICY_LIMIT: u32 = 1 << 3;
+    if let Some(mode) = active_mode {
+        // User preference may be enabled even when HDR is currently inactive.
+        const HDR_SUPPORTED: u32 = 1 << 4;
+        const MODE_HDR: u32 = 2;
+        (
+            flags & HDR_SUPPORTED != 0 && flags & POLICY_LIMIT == 0,
+            mode == MODE_HDR,
+        )
+    } else {
+        const WIDE_COLOR_ENFORCED: u32 = 1 << 2;
+        (
+            flags & 1 != 0 && flags & (WIDE_COLOR_ENFORCED | POLICY_LIMIT) == 0,
+            flags & 2 != 0 && flags & WIDE_COLOR_ENFORCED == 0,
+        )
+    }
+}
 
 #[repr(C)]
 struct ColorInfoV1 {
@@ -186,7 +218,8 @@ fn query_ccd_metadata() -> Vec<CcdMonitorMeta> {
         src_name.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
         src_name.header.adapterId = path.sourceInfo.adapterId;
         src_name.header.id = path.sourceInfo.id;
-        if unsafe { DisplayConfigGetDeviceInfo(&mut src_name.header) } != ERROR_SUCCESS.0 as i32 {
+        if unsafe { DisplayConfigGetDeviceInfo(&raw mut src_name.header) } != ERROR_SUCCESS.0 as i32
+        {
             continue;
         }
 
@@ -202,7 +235,8 @@ fn query_ccd_metadata() -> Vec<CcdMonitorMeta> {
         tgt_name.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
         tgt_name.header.adapterId = path.targetInfo.adapterId;
         tgt_name.header.id = path.targetInfo.id;
-        if unsafe { DisplayConfigGetDeviceInfo(&mut tgt_name.header) } == ERROR_SUCCESS.0 as i32 {
+        if unsafe { DisplayConfigGetDeviceInfo(&raw mut tgt_name.header) } == ERROR_SUCCESS.0 as i32
+        {
             friendly_name = wide_slice_to_string(&tgt_name.monitorFriendlyDeviceName);
         }
 
@@ -213,7 +247,7 @@ fn query_ccd_metadata() -> Vec<CcdMonitorMeta> {
 
         let mut info2 = ColorInfoV2 {
             header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(15),
+                r#type: GET_ADVANCED_COLOR_INFO_2,
                 size: size_of::<ColorInfoV2>() as u32,
                 adapterId: path.targetInfo.adapterId,
                 id: path.targetInfo.id,
@@ -223,14 +257,13 @@ fn query_ccd_metadata() -> Vec<CcdMonitorMeta> {
             bits: 0,
             active_mode: 0,
         };
-        if unsafe { DisplayConfigGetDeviceInfo(&mut info2.header) } == ERROR_SUCCESS.0 as i32 {
+        if unsafe { DisplayConfigGetDeviceInfo(&raw mut info2.header) } == ERROR_SUCCESS.0 as i32 {
             hdr_v2 = true;
-            hdr_supported = (info2.flags & (1u32 << 4)) != 0;
-            hdr_enabled = info2.active_mode == 2;
+            (hdr_supported, hdr_enabled) = hdr_state(info2.flags, Some(info2.active_mode));
         } else {
             let mut info1 = ColorInfoV1 {
                 header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(9),
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
                     size: size_of::<ColorInfoV1>() as u32,
                     adapterId: path.targetInfo.adapterId,
                     id: path.targetInfo.id,
@@ -239,9 +272,10 @@ fn query_ccd_metadata() -> Vec<CcdMonitorMeta> {
                 encoding: 0,
                 bits: 0,
             };
-            if unsafe { DisplayConfigGetDeviceInfo(&mut info1.header) } == ERROR_SUCCESS.0 as i32 {
-                hdr_supported = (info1.flags & 1) != 0 && (info1.flags & 0xC) == 0;
-                hdr_enabled = (info1.flags & 2) != 0 && (info1.flags & 4) == 0;
+            if unsafe { DisplayConfigGetDeviceInfo(&raw mut info1.header) }
+                == ERROR_SUCCESS.0 as i32
+            {
+                (hdr_supported, hdr_enabled) = hdr_state(info1.flags, None);
             }
         }
 
@@ -274,7 +308,7 @@ fn find_hmonitor_by_device(dev_name: &str) -> Option<HMONITOR> {
         let ctx = unsafe { &mut *(lparam.0 as *mut Ctx<'_>) };
         let mut mi: MONITORINFOEXW = unsafe { zeroed() };
         mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-        if unsafe { GetMonitorInfoW(hmon, &mut mi.monitorInfo) }.as_bool() {
+        if unsafe { GetMonitorInfoW(hmon, &raw mut mi.monitorInfo) }.as_bool() {
             let name = wide_slice_to_string(&mi.szDevice);
             if name.eq_ignore_ascii_case(ctx.target) {
                 ctx.found = Some(hmon);
@@ -299,6 +333,14 @@ fn find_hmonitor_by_device(dev_name: &str) -> Option<HMONITOR> {
     ctx.found
 }
 
+fn lcd_level(levels: &[u8], percent: u8) -> Option<u8> {
+    levels
+        .iter()
+        .copied()
+        .filter(|&level| level <= 100)
+        .min_by_key(|level| level.abs_diff(percent.min(100)))
+}
+
 fn set_lcd_backlight_percent(percent: u8) -> bool {
     let Ok(h) = (unsafe {
         CreateFileW(
@@ -314,7 +356,6 @@ fn set_lcd_backlight_percent(percent: u8) -> bool {
         return false;
     };
 
-    let mut level = percent.min(100);
     let mut levels = [0u8; 256];
     let mut returned = 0u32;
     let queried = unsafe {
@@ -329,16 +370,17 @@ fn set_lcd_backlight_percent(percent: u8) -> bool {
             None,
         )
     };
-    if queried.is_ok()
-        && returned > 0
-        && (returned as usize) <= levels.len()
-        && let Some(&best) = levels[..returned as usize]
-            .iter()
-            .min_by_key(|&&a| (a as i32 - level as i32).abs())
-        && best <= 100
-    {
-        level = best;
-    }
+    // IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS requires a previously advertised level.
+    let Some(level) = levels
+        .get(..returned as usize)
+        .filter(|_| queried.is_ok())
+        .and_then(|levels| lcd_level(levels, percent))
+    else {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        return false;
+    };
 
     let b = DISPLAY_BRIGHTNESS {
         ucDisplayPolicy: (DISPLAYPOLICY_AC | DISPLAYPOLICY_DC) as u8,
@@ -397,21 +439,18 @@ fn get_lcd_backlight_percent() -> Option<u8> {
     unsafe {
         let _ = CloseHandle(h);
     }
-    if !ok
-        || (returned as usize) < size_of::<DISPLAY_BRIGHTNESS>()
-        || b.ucACBrightness > 100
-        || b.ucDCBrightness > 100
-    {
+    if !ok || (returned as usize) < size_of::<DISPLAY_BRIGHTNESS>() {
         return None;
     }
 
     let mut sps = SYSTEM_POWER_STATUS::default();
     let on_ac = unsafe { GetSystemPowerStatus(&mut sps) }.is_err() || sps.ACLineStatus != 0;
-    Some(if on_ac {
+    let level = if on_ac {
         b.ucACBrightness
     } else {
         b.ucDCBrightness
-    })
+    };
+    (level <= 100).then_some(level)
 }
 
 pub fn get_monitor_under_cursor() -> Option<String> {
@@ -423,7 +462,7 @@ pub fn get_monitor_under_cursor() -> Option<String> {
     }
     let mut mi: MONITORINFOEXW = unsafe { zeroed() };
     mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    if !unsafe { GetMonitorInfoW(hmon, &mut mi.monitorInfo) }.as_bool() {
+    if !unsafe { GetMonitorInfoW(hmon, &raw mut mi.monitorInfo) }.as_bool() {
         return None;
     }
     Some(wide_slice_to_string(&mi.szDevice))
@@ -444,6 +483,99 @@ pub fn open_config_folder(dir: &Path) {
     }
 }
 
+// The public ID is a GDI source. A clone group has no unambiguous per-panel target.
+struct PhysicalMonitor([PHYSICAL_MONITOR; 1]);
+
+impl PhysicalMonitor {
+    fn open(hmon: HMONITOR) -> Option<Self> {
+        let mut count = 0;
+        unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count) }.ok()?;
+        if count != 1 {
+            return None;
+        }
+        let mut monitors = [PHYSICAL_MONITOR::default()];
+        unsafe { GetPhysicalMonitorsFromHMONITOR(hmon, &mut monitors) }.ok()?;
+        Some(Self(monitors))
+    }
+
+    fn handle(&self) -> HANDLE {
+        self.0[0].hPhysicalMonitor
+    }
+}
+
+impl Drop for PhysicalMonitor {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyPhysicalMonitors(&self.0);
+        }
+    }
+}
+
+fn read_vcp(handle: HANDLE, code: u8) -> Option<(u32, u32)> {
+    let (mut current, mut max) = (0, 0);
+    if unsafe { GetVCPFeatureAndVCPFeatureReply(handle, code, None, &mut current, Some(&mut max)) }
+        == 0
+    {
+        return None;
+    }
+    if code == 0x60 {
+        // Non-continuous input selection has no defined maximum.
+        return Some((current & 0xff, 0));
+    }
+    (max != 0 && max <= u16::MAX as u32 && current <= max).then_some((current, max))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RgbResult {
+    Applied,
+    Rejected,
+    RollbackFailed,
+}
+
+fn apply_rgb(
+    rgb: [u8; 3],
+    mut read: impl FnMut(u8) -> Option<(u32, u32)>,
+    mut write: impl FnMut(u8, u32) -> bool,
+) -> RgbResult {
+    let codes = [0x16, 0x18, 0x1A];
+    // Validate every channel before the first write. Keep the exact raw values
+    // for rollback so a failed update cannot introduce rounding drift.
+    let mut before = [(0, 0); 3];
+    for (i, code) in codes.iter().enumerate() {
+        let Some(state) = read(*code) else {
+            return RgbResult::Rejected;
+        };
+        before[i] = state;
+    }
+    for (i, code) in codes.iter().enumerate() {
+        let raw = scale_vcp(rgb[i].min(100) as u32, 100, before[i].1);
+        if !write(*code, raw) {
+            let mut result = RgbResult::Rejected;
+            for j in (0..i).rev() {
+                if !write(codes[j], before[j].0) {
+                    result = RgbResult::RollbackFailed;
+                }
+            }
+            return result;
+        }
+    }
+    RgbResult::Applied
+}
+
+fn quote_run_path(exe: &[u16]) -> Option<Vec<u16>> {
+    if exe.is_empty() || exe.len() + 2 > RUN_COMMAND_LIMIT {
+        return None;
+    }
+    let quote = b'"' as u16;
+    Some([&[quote][..], exe, &[quote, 0]].concat())
+}
+
+fn run_command() -> Option<Vec<u16>> {
+    let mut exe = [0u16; RUN_COMMAND_LIMIT + 1];
+    let len = unsafe { GetModuleFileNameW(None, &mut exe) } as usize;
+    quote_run_path(exe.get(..len)?)
+}
+
 pub struct WinDisplayBackend {
     vcp_maxima: RefCell<BTreeMap<(String, u8), u32>>,
     wallpapers: WallpaperManager,
@@ -459,27 +591,10 @@ impl Default for WinDisplayBackend {
 }
 
 impl WinDisplayBackend {
-    fn read_vcp_percent(
-        &self,
-        hphys: windows::Win32::Foundation::HANDLE,
-        device_key: &str,
-        vcp: u8,
-    ) -> Option<u8> {
-        let mut cur = 0u32;
-        let mut max_v = 0u32;
-        if unsafe { GetVCPFeatureAndVCPFeatureReply(hphys, vcp, None, &mut cur, Some(&mut max_v)) }
-            == 0
-        {
-            return None;
-        }
+    fn read_vcp_percent(&self, hphys: HANDLE, device_key: &str, vcp: u8) -> Option<u8> {
+        let (cur, max_v) = read_vcp(hphys, vcp)?;
         if vcp == 0x60 {
-            return Some((cur & 0xFF) as u8);
-        }
-        if max_v == 0 {
-            max_v = 100;
-        }
-        if cur > max_v || max_v > 65535 {
-            return None;
+            return Some(cur as u8);
         }
         self.vcp_maxima
             .borrow_mut()
@@ -494,44 +609,26 @@ impl WinDisplayBackend {
         let Some(hmon) = find_hmonitor_by_device(device_name) else {
             return false;
         };
-        let mut phys_count = 0u32;
-        if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut phys_count) }.is_err()
-            || phys_count == 0
-        {
-            return false;
-        }
-        let mut pms = vec![PHYSICAL_MONITOR::default(); phys_count as usize];
-        if unsafe { GetPhysicalMonitorsFromHMONITOR(hmon, &mut pms) }.is_err() {
-            return false;
-        }
-
-        let mut raw = value as u32;
-        if vcp_code != 0x60 && vcp_code != 0xD6 {
-            let max_v = self
-                .vcp_maxima
-                .borrow()
-                .get(&(device_name.to_ascii_lowercase(), vcp_code))
-                .copied();
-            let Some(max_v) = max_v else {
-                unsafe {
-                    let _ = DestroyPhysicalMonitors(&pms);
+        let raw = match vcp_code {
+            0x60 | 0xD6 => value as u32,
+            _ => {
+                let Some(&maximum) = self
+                    .vcp_maxima
+                    .borrow()
+                    .get(&(device_name.to_ascii_lowercase(), vcp_code))
+                else {
+                    return false;
+                };
+                if value > 100 {
+                    return false;
                 }
-                return false;
-            };
-            if value > 100 {
-                unsafe {
-                    let _ = DestroyPhysicalMonitors(&pms);
-                }
-                return false;
+                scale_vcp(value as u32, 100, maximum)
             }
-            raw = scale_vcp(value as u32, 100, max_v);
-        }
-
-        let ok = unsafe { SetVCPFeature(pms[0].hPhysicalMonitor, vcp_code, raw) } != 0;
-        unsafe {
-            let _ = DestroyPhysicalMonitors(&pms);
-        }
-        ok
+        };
+        let Some(monitor) = PhysicalMonitor::open(hmon) else {
+            return false;
+        };
+        unsafe { SetVCPFeature(monitor.handle(), vcp_code, raw) != 0 }
     }
 }
 
@@ -555,7 +652,7 @@ impl DisplayBackend for WinDisplayBackend {
             let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx<'_>) };
             let mut mi: MONITORINFOEXW = unsafe { zeroed() };
             mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-            if !unsafe { GetMonitorInfoW(hmon, &mut mi.monitorInfo) }.as_bool() {
+            if !unsafe { GetMonitorInfoW(hmon, &raw mut mi.monitorInfo) }.as_bool() {
                 return BOOL(1);
             }
 
@@ -568,11 +665,20 @@ impl DisplayBackend for WinDisplayBackend {
             let mut is_builtin = false;
             let mut hdr_supported = false;
             let mut hdr_enabled = false;
-            if let Some(m) = ctx
+            let mut matching = ctx
                 .ccd
                 .iter()
-                .find(|m| m.gdi_device.eq_ignore_ascii_case(&dev_name))
-            {
+                .filter(|m| m.gdi_device.eq_ignore_ascii_case(&dev_name));
+            let first = matching.next();
+            let cloned = matching.next().is_some();
+            if cloned {
+                // A GDI ramp is shared by the clone group, so check all targets.
+                hdr_enabled = ctx
+                    .ccd
+                    .iter()
+                    .any(|m| m.gdi_device.eq_ignore_ascii_case(&dev_name) && m.hdr_enabled);
+                friendly = dev_name.clone();
+            } else if let Some(m) = first {
                 friendly = m.friendly_name.clone();
                 is_builtin = m.is_builtin;
                 hdr_supported = m.hdr_supported;
@@ -670,31 +776,20 @@ impl DisplayBackend for WinDisplayBackend {
 
             if is_builtin {
                 hw_brightness = get_lcd_backlight_percent();
-            } else {
-                let mut phys_count = 0u32;
-                if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut phys_count) }.is_ok()
-                    && phys_count > 0
-                {
-                    let mut pms = vec![PHYSICAL_MONITOR::default(); phys_count as usize];
-                    if unsafe { GetPhysicalMonitorsFromHMONITOR(hmon, &mut pms) }.is_ok() {
-                        let hp = pms[0].hPhysicalMonitor;
-                        if let Some(b) = ctx.backend.read_vcp_percent(hp, &dev_name, 0x10) {
-                            ddc_available = true;
-                            hw_brightness = Some(b);
-                            hw_contrast = ctx.backend.read_vcp_percent(hp, &dev_name, 0x12);
-                            hw_volume = ctx.backend.read_vcp_percent(hp, &dev_name, 0x62);
-                            hw_input = ctx.backend.read_vcp_percent(hp, &dev_name, 0x60);
-                            if let (Some(r), Some(g), Some(bl)) = (
-                                ctx.backend.read_vcp_percent(hp, &dev_name, 0x16),
-                                ctx.backend.read_vcp_percent(hp, &dev_name, 0x18),
-                                ctx.backend.read_vcp_percent(hp, &dev_name, 0x1A),
-                            ) {
-                                hw_rgb_gain = Some([r, g, bl]);
-                            }
-                        }
-                        unsafe {
-                            let _ = DestroyPhysicalMonitors(&pms);
-                        }
+            } else if !cloned && let Some(monitor) = PhysicalMonitor::open(hmon) {
+                let hp = monitor.handle();
+                if let Some(b) = ctx.backend.read_vcp_percent(hp, &dev_name, 0x10) {
+                    ddc_available = true;
+                    hw_brightness = Some(b);
+                    hw_contrast = ctx.backend.read_vcp_percent(hp, &dev_name, 0x12);
+                    hw_volume = ctx.backend.read_vcp_percent(hp, &dev_name, 0x62);
+                    hw_input = ctx.backend.read_vcp_percent(hp, &dev_name, 0x60);
+                    if let (Some(r), Some(g), Some(bl)) = (
+                        ctx.backend.read_vcp_percent(hp, &dev_name, 0x16),
+                        ctx.backend.read_vcp_percent(hp, &dev_name, 0x18),
+                        ctx.backend.read_vcp_percent(hp, &dev_name, 0x1A),
+                    ) {
+                        hw_rgb_gain = Some([r, g, bl]);
                     }
                 }
             }
@@ -769,7 +864,7 @@ impl DisplayBackend for WinDisplayBackend {
         }
         let mut mi: MONITORINFOEXW = unsafe { zeroed() };
         mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-        if !unsafe { GetMonitorInfoW(hmon, &mut mi.monitorInfo) }.as_bool() {
+        if !unsafe { GetMonitorInfoW(hmon, &raw mut mi.monitorInfo) }.as_bool() {
             return false;
         }
         if !wide_slice_to_string(&mi.szDevice).eq_ignore_ascii_case(display_id) {
@@ -815,14 +910,25 @@ impl DisplayBackend for WinDisplayBackend {
     }
 
     fn set_ddc_rgb_gain(&self, display_id: &str, rgb: [u8; 3]) -> bool {
-        let r = self.set_ddc_vcp(display_id, 0x16, rgb[0].min(100) as u16);
-        let g = self.set_ddc_vcp(display_id, 0x18, rgb[1].min(100) as u16);
-        let b = self.set_ddc_vcp(display_id, 0x1A, rgb[2].min(100) as u16);
-        r && g && b
+        let Some(monitor) = find_hmonitor_by_device(display_id).and_then(PhysicalMonitor::open)
+        else {
+            return false;
+        };
+        let handle = monitor.handle();
+        let result = apply_rgb(
+            rgb,
+            |code| read_vcp(handle, code),
+            |code, raw| unsafe { SetVCPFeature(handle, code, raw) != 0 },
+        );
+        if result == RgbResult::RollbackFailed {
+            unsafe { OutputDebugStringW(w!("LumaWin: RGB gain rollback failed\n")) };
+        }
+        result == RgbResult::Applied
     }
 
     fn set_ddc_standby(&self, display_id: &str) -> bool {
-        self.set_ddc_vcp(display_id, 0xD6, 0x04)
+        // MCCS power mode 0x02 selects DPMS standby. 0x04 selects off.
+        self.set_ddc_vcp(display_id, 0xD6, 0x02)
     }
 
     fn set_gamma_ramp(&self, display_id: &str, ramp: &GammaRamp) -> bool {
@@ -830,7 +936,14 @@ impl DisplayBackend for WinDisplayBackend {
             return false;
         }
         let dev_wide = to_wide_null(display_id);
-        let hdc = unsafe { CreateDCW(w!("DISPLAY"), PCWSTR(dev_wide.as_ptr()), None, None) };
+        let hdc = unsafe {
+            CreateDCW(
+                PCWSTR(dev_wide.as_ptr()),
+                PCWSTR(dev_wide.as_ptr()),
+                None,
+                None,
+            )
+        };
         if hdc.0.is_null() {
             return false;
         }
@@ -846,25 +959,42 @@ impl DisplayBackend for WinDisplayBackend {
         if display_id.is_empty() {
             return false;
         }
-        for m in query_ccd_metadata() {
-            if m.gdi_device.eq_ignore_ascii_case(display_id) {
-                if !m.hdr_supported {
-                    return false;
-                }
-                let req = SetColorState {
-                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                        r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(if m.hdr_v2 { 16 } else { 10 }),
-                        size: size_of::<SetColorState>() as u32,
-                        adapterId: m.adapter_id,
-                        id: m.target_id,
-                    },
-                    value: u32::from(enabled),
-                };
-                return unsafe { DisplayConfigSetDeviceInfo(&req.header) }
-                    == ERROR_SUCCESS.0 as i32;
-            }
+        let mut targets = query_ccd_metadata()
+            .into_iter()
+            .filter(|m| m.gdi_device.eq_ignore_ascii_case(display_id));
+        let Some(m) = targets.next() else {
+            return false;
+        };
+        if !m.hdr_supported || targets.next().is_some() {
+            return false;
         }
-        false
+        let req = SetColorState {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: if m.hdr_v2 {
+                    SET_HDR_STATE
+                } else {
+                    DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE
+                },
+                size: size_of::<SetColorState>() as u32,
+                adapterId: m.adapter_id,
+                id: m.target_id,
+            },
+            value: u32::from(enabled),
+        };
+        if unsafe { DisplayConfigSetDeviceInfo(&raw const req.header) } != ERROR_SUCCESS.0 as i32 {
+            return false;
+        }
+        // The user preference and active color mode can differ. The engine
+        // may restore a GDI ramp immediately after disabling HDR.
+        let mut current = query_ccd_metadata()
+            .into_iter()
+            .filter(|target| target.gdi_device.eq_ignore_ascii_case(display_id));
+        current.next().is_some_and(|target| {
+            target.target_id == m.target_id
+                && target.adapter_id == m.adapter_id
+                && target.hdr_supported
+                && target.hdr_enabled == enabled
+        }) && current.next().is_none()
     }
 
     fn set_display_mode(&self, display_id: &str, mode: DisplayMode) -> bool {
@@ -893,12 +1023,15 @@ impl DisplayBackend for WinDisplayBackend {
         }
         dm.dmPelsWidth = mode.width;
         dm.dmPelsHeight = mode.height;
-        dm.dmDisplayFrequency = mode.refresh_hz;
         dm.Anonymous1.Anonymous2.dmDisplayOrientation =
             windows::Win32::Graphics::Gdi::DEVMODE_DISPLAY_ORIENTATION(deg_to_dm_orientation(
                 mode.orientation,
             ));
-        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_DISPLAYORIENTATION;
+        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYORIENTATION;
+        if mode.refresh_hz > 1 {
+            dm.dmDisplayFrequency = mode.refresh_hz;
+            dm.dmFields |= DM_DISPLAYFREQUENCY;
+        }
 
         if unsafe {
             ChangeDisplaySettingsExW(PCWSTR(dev_wide.as_ptr()), Some(&dm), None, CDS_TEST, None)
@@ -921,26 +1054,6 @@ impl DisplayBackend for WinDisplayBackend {
         if display_id.is_empty() {
             return false;
         }
-        let target_wide = to_wide_null(display_id);
-        let mut target_dm: DEVMODEW = unsafe { zeroed() };
-        target_dm.dmSize = size_of::<DEVMODEW>() as u16;
-        if !unsafe {
-            EnumDisplaySettingsExW(
-                PCWSTR(target_wide.as_ptr()),
-                ENUM_CURRENT_SETTINGS,
-                &mut target_dm,
-                Default::default(),
-            )
-        }
-        .as_bool()
-        {
-            return false;
-        }
-        let off = unsafe { target_dm.Anonymous1.Anonymous2.dmPosition };
-        if off.x == 0 && off.y == 0 {
-            return true;
-        }
-
         struct Move {
             wide_name: Vec<u16>,
             before: DEVMODEW,
@@ -980,26 +1093,41 @@ impl DisplayBackend for WinDisplayBackend {
                 return false;
             }
             before.dmFields = DM_POSITION;
-            let mut after = before;
-            unsafe {
-                after.Anonymous1.Anonymous2.dmPosition.x -= off.x;
-                after.Anonymous1.Anonymous2.dmPosition.y -= off.y;
-            }
             moves.push(Move {
                 wide_name,
                 before,
-                after,
+                after: before,
                 was_primary: (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE).0 != 0,
                 is_target: dev_name.eq_ignore_ascii_case(display_id),
             });
         }
 
-        if !moves.iter().any(|m| m.is_target) {
+        let Some(target) = moves.iter().find(|m| m.is_target) else {
+            return false;
+        };
+        if target.was_primary {
+            return true;
+        }
+        if moves.iter().filter(|m| m.was_primary).count() != 1 {
             return false;
         }
+        // Use the same topology snapshot for the translation and the rollback.
+        let off = unsafe { target.before.Anonymous1.Anonymous2.dmPosition };
+        for m in &mut moves {
+            let pos = unsafe { &mut m.after.Anonymous1.Anonymous2.dmPosition };
+            let (Some(x), Some(y)) = (pos.x.checked_sub(off.x), pos.y.checked_sub(off.y)) else {
+                return false;
+            };
+            pos.x = x;
+            pos.y = y;
+        }
 
-        let stage = |name: &[u16], dm: &DEVMODEW, primary: bool| -> bool {
-            let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
+        let change = |name: &[u16], dm: &DEVMODEW, primary: bool, test: bool| -> bool {
+            let mut flags = if test {
+                CDS_TEST
+            } else {
+                CDS_UPDATEREGISTRY | CDS_NORESET
+            };
             if primary {
                 flags |= CDS_SET_PRIMARY;
             }
@@ -1008,9 +1136,15 @@ impl DisplayBackend for WinDisplayBackend {
             }) == DISP_CHANGE_SUCCESSFUL
         };
 
+        if !moves
+            .iter()
+            .all(|m| change(&m.wide_name, &m.after, m.is_target, true))
+        {
+            return false;
+        }
         let mut staged = true;
         for m in &moves {
-            if !stage(&m.wide_name, &m.after, m.is_target) {
+            if !change(&m.wide_name, &m.after, m.is_target, false) {
                 staged = false;
                 break;
             }
@@ -1023,13 +1157,17 @@ impl DisplayBackend for WinDisplayBackend {
             return true;
         }
 
+        let mut restored = true;
         for m in &moves {
-            if !stage(&m.wide_name, &m.before, m.was_primary) {
-                unsafe { OutputDebugStringW(w!("LumaWin: layout rollback failed\n")) };
-            }
+            restored &= change(&m.wide_name, &m.before, m.was_primary, false);
         }
-        unsafe {
-            let _ = ChangeDisplaySettingsExW(PCWSTR::null(), None, None, Default::default(), None);
+        // Never activate a partially restored registry layout.
+        if !restored
+            || unsafe {
+                ChangeDisplaySettingsExW(PCWSTR::null(), None, None, Default::default(), None)
+            } != DISP_CHANGE_SUCCESSFUL
+        {
+            unsafe { OutputDebugStringW(w!("LumaWin: layout rollback failed\n")) };
         }
         false
     }
@@ -1054,16 +1192,12 @@ impl DisplayBackend for WinDisplayBackend {
         }
 
         let rc = if enabled {
-            let mut exe = [0u16; 32768];
-            let len = unsafe { GetModuleFileNameW(None, &mut exe) } as usize;
-            if len == 0 || len + 3 >= exe.len() {
+            let Some(quoted) = run_command() else {
                 unsafe {
                     let _ = RegCloseKey(key);
                 }
                 return false;
-            }
-            let exe_str = String::from_utf16_lossy(&exe[..len]);
-            let quoted = to_wide_null(&format!("\"{exe_str}\""));
+            };
             let bytes = unsafe {
                 std::slice::from_raw_parts(quoted.as_ptr() as *const u8, quoted.len() * 2)
             };
@@ -1097,7 +1231,7 @@ impl DisplayBackend for WinDisplayBackend {
             return false;
         }
 
-        let mut buf = [0u16; 32768];
+        let mut buf = [0u16; RUN_COMMAND_LIMIT + 1];
         let mut kind = REG_VALUE_TYPE(0);
         let mut sz = (buf.len() * 2) as u32;
         let rc = unsafe {
@@ -1117,19 +1251,20 @@ impl DisplayBackend for WinDisplayBackend {
             return false;
         }
         let units = (sz / 2) as usize;
-        if buf[units - 1] != 0 {
+        if units > buf.len() || buf[units - 1] != 0 || buf[..units - 1].contains(&0) {
             return false;
         }
-        let val = wide_slice_to_string(&buf[..units]);
-
-        let mut exe = [0u16; 32768];
-        let len = unsafe { GetModuleFileNameW(None, &mut exe) } as usize;
-        if len == 0 || len >= exe.len() {
+        let Some(expected) = run_command() else {
             return false;
+        };
+        let value = &buf[..units - 1];
+        let quoted = &expected[..expected.len() - 1];
+        let bare = &quoted[1..quoted.len() - 1];
+        unsafe {
+            CompareStringOrdinal(value, quoted, true) == CSTR_EQUAL
+                || (!bare.contains(&(b' ' as u16))
+                    && CompareStringOrdinal(value, bare, true) == CSTR_EQUAL)
         }
-        let exe_str = String::from_utf16_lossy(&exe[..len]);
-        let expected = format!("\"{exe_str}\"");
-        val.eq_ignore_ascii_case(&expected) || val.eq_ignore_ascii_case(&exe_str)
     }
 
     fn apply_wallpaper(&mut self, display: &PhysicalDisplay, spec: WallpaperSpec<'_>) {
@@ -1138,5 +1273,73 @@ impl DisplayBackend for WinDisplayBackend {
 
     fn shutdown_wallpapers(&mut self) {
         self.wallpapers.shutdown_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hdr_policy_wcg_and_user_preference_are_distinct() {
+        assert_eq!(hdr_state(3, None), (true, true));
+        assert_eq!(hdr_state(7, None), (false, false));
+        assert_eq!(hdr_state(9, None), (false, false));
+        assert_eq!(hdr_state(0x43, Some(1)), (false, false));
+        assert_eq!(hdr_state(0x31, Some(0)), (true, false));
+        assert_eq!(hdr_state(0x39, Some(0)), (false, false));
+        assert_eq!(hdr_state(0x33, Some(2)), (true, true));
+    }
+
+    #[test]
+    fn lcd_only_uses_advertised_percentages() {
+        assert_eq!(lcd_level(&[], 55), None);
+        assert_eq!(lcd_level(&[255, 101], 100), None);
+        assert_eq!(lcd_level(&[101, 80, 20], 100), Some(80));
+        assert_eq!(lcd_level(&[10, 30, 55], 43), Some(55));
+    }
+
+    #[test]
+    fn rgb_checks_each_channel_and_rolls_back_raw_values_in_reverse() {
+        let mut writes = Vec::new();
+        let mut write = |code, raw| {
+            writes.push((code, raw));
+            code != 0x1A
+        };
+        assert_eq!(
+            apply_rgb(
+                [50; 3],
+                |code| (code != 0x18).then_some((20, 100)),
+                &mut write
+            ),
+            RgbResult::Rejected
+        );
+        assert_eq!(
+            apply_rgb(
+                [50; 3],
+                |code| match code {
+                    0x16 => Some((41, 255)),
+                    0x18 => Some((23, 100)),
+                    _ => Some((1, 200)),
+                },
+                write
+            ),
+            RgbResult::Rejected
+        );
+        assert_eq!(
+            writes,
+            [(0x16, 128), (0x18, 50), (0x1A, 100), (0x18, 23), (0x16, 41)]
+        );
+    }
+
+    #[test]
+    fn run_command_limits_include_quotes_and_preserve_utf16() {
+        assert!(quote_run_path(&[]).is_none());
+        let exe = [0xd800; 258];
+        let cmd = quote_run_path(&exe).unwrap();
+        assert_eq!(&cmd[1..259], &exe);
+        assert_eq!(cmd[0], 34);
+        assert_eq!(&cmd[259..], &[34, 0]);
+        assert!(quote_run_path(&[65; 259]).is_none());
     }
 }

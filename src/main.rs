@@ -7,6 +7,8 @@ mod config;
 mod engine;
 mod i18n;
 mod lut;
+#[cfg(any(windows, test))]
+mod ui_state;
 
 #[cfg(target_os = "windows")]
 mod win_display;
@@ -126,17 +128,19 @@ fn print_status<B: DisplayBackend>(eng: &mut LumaEngine<B>) {
         } else {
             tr("Внешний", "External")
         };
-        let ddc = if phys.is_builtin {
+        let ddc = if phys.is_builtin && phys.hardware_brightness.is_some() {
             "LCD Backlight"
-        } else if phys.ddc_available {
+        } else if phys.ddc_available && prof.ddc_enabled {
             "DDC/CI OK"
+        } else if phys.hdr_enabled {
+            tr("LUT отключена в HDR", "LUT disabled in HDR")
         } else {
             "Software LUT"
         };
-        let hdr = if !phys.hdr_supported {
-            "SDR"
-        } else if phys.hdr_enabled {
+        let hdr = if phys.hdr_enabled {
             "HDR ON"
+        } else if !phys.hdr_supported {
+            "SDR"
         } else {
             "HDR ready"
         };
@@ -157,7 +161,7 @@ fn print_status<B: DisplayBackend>(eng: &mut LumaEngine<B>) {
             tr("Яркость", "Brightness"),
             (prof.brightness * 100.0).round() as i32
         );
-        if prof.has_lut_adjustments() {
+        if !phys.hdr_enabled && prof.has_lut_adjustments() {
             println!(
                 "    Color LUT: contrast={:+.0}%, gain={:+.0}%, gamma={:+.0}%, warmth={:.0}%",
                 prof.lut_contrast * 100.0,
@@ -184,6 +188,14 @@ fn print_status<B: DisplayBackend>(eng: &mut LumaEngine<B>) {
 fn check_cli_error<B: DisplayBackend>(eng: &mut LumaEngine<B>) {
     if let Some(err) = eng.last_error.take() {
         eprintln!("Error: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn check_cli_targets<B: DisplayBackend>(eng: &mut LumaEngine<B>) {
+    check_cli_error(eng);
+    if eng.displays.is_empty() {
+        eprintln!("{}", tr("Нет активных экранов", "No active displays"));
         std::process::exit(1);
     }
 }
@@ -215,6 +227,7 @@ fn main() {
                 std::process::exit(1);
             };
             let mut eng = new_engine_for_cli();
+            check_cli_targets(&mut eng);
             eng.apply_preset(preset);
             check_cli_error(&mut eng);
             println!("Preset applied: {}", preset.as_str());
@@ -230,10 +243,14 @@ fn main() {
                 std::process::exit(1);
             }
             let mut eng = new_engine_for_cli();
+            check_cli_targets(&mut eng);
             let ids: Vec<String> = eng.displays.iter().map(|d| d.id.clone()).collect();
             let v = pct / 100.0;
             for id in ids {
                 eng.set_brightness(&id, v, false);
+                if eng.config.sync_brightness {
+                    break;
+                }
             }
             check_cli_error(&mut eng);
             println!("Brightness set to {:.0}%", v * 100.0);
@@ -245,15 +262,28 @@ fn main() {
                 eprintln!("Wallpaper file not found: {}", path.display());
                 std::process::exit(1);
             }
-            let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let Ok(abs) = std::path::absolute(path) else {
+                eprintln!("Cannot resolve {}", path.display());
+                std::process::exit(1);
+            };
             let saved = abs.to_string_lossy().into_owned();
             let mut eng = new_engine_for_cli();
-            let ids: Vec<String> = eng.displays.iter().map(|d| d.id.clone()).collect();
-            for id in ids {
-                eng.set_wallpaper(&id, Some(saved.clone()));
+            check_cli_targets(&mut eng);
+            // The one-shot CLI owns neither an STA nor a playback message loop.
+            for display in &eng.displays {
+                if let Some(profile) = eng.config.displays.get_mut(&display.id) {
+                    profile.wallpaper_path = Some(saved.clone());
+                }
             }
+            eng.persist();
             check_cli_error(&mut eng);
-            println!("Wallpaper saved: {saved}");
+            println!(
+                "{} {saved}",
+                tr(
+                    "Обои сохранены для следующего запуска из трея:",
+                    "Wallpaper saved for next tray startup:"
+                )
+            );
             return;
         }
         _ => {

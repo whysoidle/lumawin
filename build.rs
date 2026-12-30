@@ -12,11 +12,34 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/lumawin.manifest");
     println!("cargo:rerun-if-changed=assets/LumaWin.ico");
 
+    println!("cargo:rerun-if-changed=Cargo.toml");
     let build_num = fs::read_to_string("BUILD")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
-        .unwrap_or_else(|| "1".to_string());
+        .expect("read BUILD")
+        .trim()
+        .parse::<u16>()
+        .expect("BUILD must be a Windows version component");
+    let version = env!("CARGO_PKG_VERSION");
+    let full = format!("{version}.{build_num}");
+    let numeric = full.replace('.', ",");
+    let rc = fs::read_to_string("assets/lumawin.rc").expect("read version resource");
+    for field in [
+        format!("FILEVERSION {numeric}"),
+        format!("PRODUCTVERSION {numeric}"),
+        format!(r#"VALUE "FileVersion", "{full}""#),
+        format!(r#"VALUE "ProductVersion", "{version}""#),
+    ] {
+        assert!(
+            rc.lines().any(|line| line.trim() == field),
+            "assets/lumawin.rc must contain {field}"
+        );
+    }
+    let manifest = fs::read_to_string("assets/lumawin.manifest").expect("read manifest");
+    assert!(
+        manifest
+            .lines()
+            .any(|line| line.trim() == format!(r#"version="{full}""#)),
+        "manifest version must be {full}"
+    );
     println!("cargo:rustc-env=LUMAWIN_BUILD={build_num}");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -26,7 +49,7 @@ fn main() {
 
     println!("cargo:rerun-if-env-changed=WINDRES");
     println!("cargo:rerun-if-env-changed=RC");
-    println!("cargo:rerun-if-env-changed=VSCMD_ARG_TGT_ARCH");
+    println!("cargo:rerun-if-env-changed=PATH");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
@@ -75,27 +98,42 @@ fn find_windows_sdk_rc() -> Option<PathBuf> {
     None
 }
 
+// Allow check/clippy without a cross SDK, but never silently link an EXE
+// without its DPI manifest. Use a distinct path so stale objects cannot pass.
+fn resource_status(
+    status: std::io::Result<std::process::ExitStatus>,
+    tool: &Path,
+    explicit: bool,
+    output: &Path,
+) {
+    match status {
+        Ok(s) if s.success() => println!("cargo:rustc-link-arg={}", output.display()),
+        Err(e) if !cfg!(windows) && !explicit && e.kind() == std::io::ErrorKind::NotFound => {
+            println!(
+                "cargo:warning={} missing, only check/clippy supported",
+                tool.display()
+            );
+            println!("cargo:rustc-link-arg={}.missing", output.display());
+        }
+        Ok(s) => panic!("{} failed with status {s}", tool.display()),
+        Err(e) => panic!("Failed to invoke {}: {e}", tool.display()),
+    }
+}
+
 fn embed_rc_msvc(out_dir: &Path) {
-    let Some(rc) = find_windows_sdk_rc() else {
-        // When cross-checking on non-Windows hosts (`cargo check --target x86_64-pc-windows-msvc`),
-        // rc.exe is not present and link artifacts are not consumed.
+    let rc = find_windows_sdk_rc().unwrap_or_else(|| {
         if cfg!(windows) {
             panic!("Windows SDK rc.exe not found; install Windows 10/11 SDK");
         }
-        return;
-    };
+        PathBuf::from("llvm-rc")
+    });
     let res_path = out_dir.join("lumawin.res");
     let status = Command::new(&rc)
         .args(["/nologo", "/c65001", "/I", "assets", "/fo"])
         .arg(&res_path)
         .arg("assets/lumawin.rc")
-        .status()
-        .unwrap_or_else(|e| panic!("Failed to invoke {}: {e}", rc.display()));
-    assert!(
-        status.success(),
-        "rc.exe failed compiling assets/lumawin.rc"
-    );
-    println!("cargo:rustc-link-arg={}", res_path.display());
+        .status();
+    resource_status(status, &rc, env::var_os("RC").is_some(), &res_path);
 }
 
 fn embed_rc_gnu(out_dir: &Path) {
@@ -121,10 +159,10 @@ fn embed_rc_gnu(out_dir: &Path) {
         ])
         .arg(&res_obj)
         .status();
-    match status {
-        Ok(s) if s.success() => println!("cargo:rustc-link-arg={}", res_obj.display()),
-        _ if !cfg!(windows) => {}
-        Ok(s) => panic!("{windres} failed with status {s}"),
-        Err(e) => panic!("Failed to invoke {windres}: {e}"),
-    }
+    resource_status(
+        status,
+        Path::new(&windres),
+        env::var_os("WINDRES").is_some(),
+        &res_obj,
+    );
 }

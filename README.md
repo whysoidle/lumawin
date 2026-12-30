@@ -32,7 +32,7 @@
 
 ## Сборка на Windows 10/11
 
-Требуется только Rust (`stable-x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` или `x86_64-pc-windows-gnu`) — **C++-компилятор больше не нужен**.
+Для MSVC установите Rust stable с нужной целью, Visual Studio Build Tools с линкером и Windows 10/11 SDK с `rc.exe`. Для MinGW нужны линкер и `windres` соответствующей архитектуры. Код приложения целиком на Rust. Пути к компиляторам ресурсов можно задать переменными `RC` и `WINDRES`.
 
 ```powershell
 .\scripts\build.ps1
