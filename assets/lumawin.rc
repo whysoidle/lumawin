@@ -1,11 +1,9 @@
-#include <winver.h>
-
 1 ICON "LumaWin.ico"
 1 24 "lumawin.manifest"
 
-VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,1,0,1
- PRODUCTVERSION 0,1,0,1
+1 VERSIONINFO
+ FILEVERSION 0,2,0,2
+ PRODUCTVERSION 0,2,0,2
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -18,11 +16,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "whysoidle"
             VALUE "FileDescription", "LumaWin — Display Controller & Live Wallpapers"
-            VALUE "FileVersion", "0.1.0.1"
+            VALUE "FileVersion", "0.2.0.2"
             VALUE "InternalName", "lumawin"
             VALUE "OriginalFilename", "LumaWin.exe"
             VALUE "ProductName", "LumaWin"
-            VALUE "ProductVersion", "0.1.0"
+            VALUE "ProductVersion", "0.2.0"
         END
     END
     BLOCK "VarFileInfo"

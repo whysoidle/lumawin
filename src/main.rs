@@ -3,13 +3,20 @@
     windows_subsystem = "windows"
 )]
 
-mod bridge;
 mod config;
 mod engine;
 mod i18n;
 mod lut;
 
+#[cfg(target_os = "windows")]
+mod win_display;
+#[cfg(target_os = "windows")]
+mod win_ui;
+#[cfg(target_os = "windows")]
+mod win_wallpaper;
+
 use std::env;
+use std::path::Path;
 
 use config::PresetKind;
 use engine::{DisplayBackend, LumaEngine};
@@ -20,10 +27,7 @@ const BUILD: &str = env!("LUMAWIN_BUILD");
 
 #[cfg(target_os = "windows")]
 fn attach_parent_console_if_cli() {
-    unsafe extern "system" {
-        fn AttachConsole(dw_process_id: u32) -> i32;
-    }
-    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
@@ -31,6 +35,29 @@ fn attach_parent_console_if_cli() {
 
 #[cfg(not(target_os = "windows"))]
 fn attach_parent_console_if_cli() {}
+
+#[cfg(target_os = "windows")]
+fn new_engine_for_cli() -> LumaEngine<win_display::WinDisplayBackend> {
+    LumaEngine::new(win_display::WinDisplayBackend::default())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn new_engine_for_cli() -> LumaEngine<engine::MockBackend> {
+    LumaEngine::new(engine::MockBackend::default())
+}
+
+#[cfg(target_os = "windows")]
+fn run_native_app() -> i32 {
+    win_ui::run_native_app()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn run_native_app() -> i32 {
+    eprintln!(
+        "LumaWin native UI requires Windows 10/11. Use `--status`, `--version`, or build on Windows."
+    );
+    1
+}
 
 fn print_help() {
     if is_russian() {
@@ -99,12 +126,10 @@ fn print_status<B: DisplayBackend>(eng: &mut LumaEngine<B>) {
         } else {
             tr("Внешний", "External")
         };
-        let ddc = if phys.is_builtin && phys.hardware_brightness.is_some() {
+        let ddc = if phys.is_builtin {
             "LCD Backlight"
-        } else if phys.ddc_available && prof.ddc_enabled {
+        } else if phys.ddc_available {
             "DDC/CI OK"
-        } else if phys.hdr_enabled {
-            "No brightness control (HDR)"
         } else {
             "Software LUT"
         };
@@ -151,15 +176,14 @@ fn print_status<B: DisplayBackend>(eng: &mut LumaEngine<B>) {
                 .unwrap_or(tr("не выбраны", "none"))
         );
     }
+    if let Some(err) = eng.last_error.take() {
+        eprintln!("Warning: {err}");
+    }
 }
 
-fn check_cli<B: DisplayBackend>(eng: &LumaEngine<B>) {
-    if let Some(err) = &eng.last_error {
-        eprintln!("{err}");
-        std::process::exit(1);
-    }
-    if eng.displays.is_empty() {
-        eprintln!("No displays found");
+fn check_cli_error<B: DisplayBackend>(eng: &mut LumaEngine<B>) {
+    if let Some(err) = eng.last_error.take() {
+        eprintln!("Error: {err}");
         std::process::exit(1);
     }
 }
@@ -170,97 +194,75 @@ fn main() {
         attach_parent_console_if_cli();
     }
 
-    if let Some(command) = args.first() {
-        match command.as_str() {
-            "--help" | "-h" => {
-                print_help();
-                return;
-            }
-            "--version" | "-V" => {
-                println!("lumawin {VERSION} (build {BUILD})");
-                return;
-            }
-            "--status" => {
-                let mut eng = bridge::new_engine_for_cli();
-                if let Some(err) = &eng.last_error {
-                    eprintln!("{err}");
-                    std::process::exit(1);
-                }
-                print_status(&mut eng);
-                return;
-            }
-            "--preset" => {
-                if let Some(name) = args.get(1)
-                    && let Some(preset) = PresetKind::from_str(name)
-                {
-                    let mut eng = bridge::new_engine_for_cli();
-                    check_cli(&eng);
-                    eng.apply_preset(preset);
-                    check_cli(&eng);
-                    println!("Preset applied: {}", preset.as_str());
-                    return;
-                } else {
-                    eprintln!("Usage: LumaWin --preset day|evening|gaming");
-                    std::process::exit(1);
-                }
-            }
-            "--brightness" => {
-                if let Some(raw) = args.get(1)
-                    && let Ok(pct) = raw.parse::<f32>()
-                    && (-50.0..=100.0).contains(&pct)
-                {
-                    let mut eng = bridge::new_engine_for_cli();
-                    check_cli(&eng);
-                    let ids: Vec<String> = eng.displays.iter().map(|d| d.id.clone()).collect();
-                    let v = (pct / 100.0).clamp(-0.5, 1.0);
-                    for id in ids {
-                        eng.set_brightness(&id, v, false);
-                        if eng.config.sync_brightness {
-                            break;
-                        }
-                    }
-                    check_cli(&eng);
-                    println!("Brightness set to {:.0}%", v * 100.0);
-                    return;
-                } else {
-                    eprintln!("Usage: LumaWin --brightness <-50..100>");
-                    std::process::exit(1);
-                }
-            }
-            "--wallpaper" => {
-                if let Some(path) = args.get(1) {
-                    let Ok(file) = std::path::absolute(path) else {
-                        std::process::exit(1)
-                    };
-                    if !file.is_file() {
-                        eprintln!("Video file not found: {path}");
-                        std::process::exit(1);
-                    }
-                    let mut eng = bridge::new_engine_for_cli();
-                    check_cli(&eng);
-                    // The short-lived CLI has no COM apartment or message loop.
-                    for display in &eng.displays {
-                        if let Some(profile) = eng.config.displays.get_mut(&display.id) {
-                            profile.wallpaper_path = Some(file.to_string_lossy().into_owned());
-                        }
-                    }
-                    eng.persist();
-                    check_cli(&eng);
-                    println!("Wallpaper saved for next tray startup: {}", file.display());
-                    return;
-                } else {
-                    eprintln!("Usage: LumaWin --wallpaper C:\\path\\to\\video.mp4");
-                    std::process::exit(1);
-                }
-            }
-            _ => {
-                eprintln!("Unknown option: {command}");
+    match args.first().map(String::as_str) {
+        None => {}
+        Some("--help" | "-h") if args.len() == 1 => {
+            print_help();
+            return;
+        }
+        Some("--version" | "-V") if args.len() == 1 => {
+            println!("lumawin {VERSION} (build {BUILD})");
+            return;
+        }
+        Some("--status") if args.len() == 1 => {
+            let mut eng = new_engine_for_cli();
+            print_status(&mut eng);
+            return;
+        }
+        Some("--preset") if args.len() == 2 => {
+            let Some(preset) = PresetKind::from_str(&args[1]) else {
+                eprintln!("Usage: LumaWin --preset day|evening|gaming");
+                std::process::exit(1);
+            };
+            let mut eng = new_engine_for_cli();
+            eng.apply_preset(preset);
+            check_cli_error(&mut eng);
+            println!("Preset applied: {}", preset.as_str());
+            return;
+        }
+        Some("--brightness") if args.len() == 2 => {
+            let Ok(pct) = args[1].parse::<f32>() else {
+                eprintln!("Usage: LumaWin --brightness <-50..100>");
+                std::process::exit(1);
+            };
+            if !pct.is_finite() || !(-50.0..=100.0).contains(&pct) {
+                eprintln!("Brightness must be between -50 and 100");
                 std::process::exit(1);
             }
+            let mut eng = new_engine_for_cli();
+            let ids: Vec<String> = eng.displays.iter().map(|d| d.id.clone()).collect();
+            let v = pct / 100.0;
+            for id in ids {
+                eng.set_brightness(&id, v, false);
+            }
+            check_cli_error(&mut eng);
+            println!("Brightness set to {:.0}%", v * 100.0);
+            return;
+        }
+        Some("--wallpaper") if args.len() == 2 => {
+            let path = Path::new(&args[1]);
+            if !path.is_file() {
+                eprintln!("Wallpaper file not found: {}", path.display());
+                std::process::exit(1);
+            }
+            let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let saved = abs.to_string_lossy().into_owned();
+            let mut eng = new_engine_for_cli();
+            let ids: Vec<String> = eng.displays.iter().map(|d| d.id.clone()).collect();
+            for id in ids {
+                eng.set_wallpaper(&id, Some(saved.clone()));
+            }
+            check_cli_error(&mut eng);
+            println!("Wallpaper saved: {saved}");
+            return;
+        }
+        _ => {
+            eprintln!("Unknown or malformed arguments. Run `LumaWin --help`.");
+            std::process::exit(1);
         }
     }
 
-    let code = bridge::run_native_app();
+    let code = run_native_app();
     if code != 0 {
         std::process::exit(code);
     }
