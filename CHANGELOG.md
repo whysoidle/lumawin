@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.1] - 2026-12-31 (build 4)
+### Fixed & Improved
+- **Clean Flyout & OSD Collapse Animation:** Stopped fading DirectComposition foreground opacity separately from the DWM Desktop Acrylic backdrop (which previously made text vanish while the empty Acrylic pane lingered) and replaced the long ~700 ms spring tail on close with a crisp `110 ms` Fluent 2 slide-down exit (`150 ms` layered alpha exit for OSD) with the outer glass rim locked flush to DWM window bounds.
+- **Native Windows 11 System Colors (`UISettings` + `ColorPrevalence`):** Switched accent and theme palette generation to Microsoft's official WinRT `Windows::UI::ViewManagement::UISettings` (`Accent`, `AccentLight1/2/3`, `AccentDark1/2`), removed the hardcoded blue atmospheric wash in favor of authentic neutral Windows 11 Fluent 2 surfaces (`#202020` / `#F3F3F3`), added support for Windows 11 `Personalize\ColorPrevalence` (optional Start/Taskbar accent glass tint) and `DWM\ColorPrevalence` (`DWMWA_BORDER_COLOR` + accented window rim), and subscribed to `WM_DWMCOLORIZATIONCOLORCHANGED` for instant live color updates.
+
 ## [0.3.0] - 2026-12-30 (build 3)
 ### Added & Changed
 - **Windows 11 Airy Glass Islands & True Desktop Acrylic:** Cleared Direct2D backdrop to pure alpha `0.0` over `DWMSBT_TRANSIENTWINDOW` with a feather-light vertical atmospheric wash and crystalline `1 px` outer rim, letting real Windows 11 Desktop Acrylic shine through cleanly. Upgraded all section cards to floating Airy Glass Islands with vertical glass gradients, soft ambient shadows, `1 px` top specular highlights (`ControlElevationBorder`), `Rise to Meet Pointer` hover lift, and clipped pointer-following radial glass sheen.

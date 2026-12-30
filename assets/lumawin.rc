@@ -2,8 +2,8 @@
 1 24 "lumawin.manifest"
 
 1 VERSIONINFO
- FILEVERSION 0,3,0,3
- PRODUCTVERSION 0,3,0,3
+ FILEVERSION 0,3,1,4
+ PRODUCTVERSION 0,3,1,4
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -16,11 +16,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "whysoidle"
             VALUE "FileDescription", "LumaWin — Display Controller & Live Wallpapers"
-            VALUE "FileVersion", "0.3.0.3"
+            VALUE "FileVersion", "0.3.1.4"
             VALUE "InternalName", "lumawin"
             VALUE "OriginalFilename", "LumaWin.exe"
             VALUE "ProductName", "LumaWin"
-            VALUE "ProductVersion", "0.3.0"
+            VALUE "ProductVersion", "0.3.1"
         END
     END
     BLOCK "VarFileInfo"

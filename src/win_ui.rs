@@ -6,7 +6,7 @@
 
 #![cfg(target_os = "windows")]
 
-use crate::anim::{ContactGlow, Smooth, Spring, attention_pulse, fluent_decelerate, lerp};
+use crate::anim::{ContactGlow, MAX_DT, Smooth, Spring, attention_pulse, fluent_decelerate, lerp};
 use crate::ui_state::{
     FrameClock, UiCell, content_x, next_focus, popup_active, popup_offset, refresh_choices,
     scrollbar_thumb,
@@ -18,6 +18,8 @@ use std::mem::{size_of, zeroed};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use windows::UI::Color as WinUiColor;
+use windows::UI::ViewManagement::{UIColorType, UISettings};
 use windows::Win32::Foundation::{
     COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HWND, LPARAM,
     LRESULT, POINT, RECT, WPARAM,
@@ -41,8 +43,9 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_BITFIELDS, BITMAPINFO, BITMAPV5HEADER, BLACKNESS, BeginPaint, COLOR_HIGHLIGHT,
@@ -94,10 +97,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WA_INACTIVE, WHEEL_DELTA,
     WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_QUIT,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER,
-    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND,
+    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL,
+    WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
+    WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows_core::{BOOL, PCWSTR, PWSTR, w};
@@ -274,22 +277,95 @@ fn is_system_animations_enabled() -> bool {
     }
 }
 
-fn get_system_accent(dark: bool) -> D2D1_COLOR_F {
-    if let Some(abgr) = read_reg_dword(w!("Software\\Microsoft\\Windows\\DWM"), w!("AccentColor")) {
-        let mut r = (abgr & 0xFF) as f32 / 255.0;
-        let mut g = ((abgr >> 8) & 0xFF) as f32 / 255.0;
-        let mut b = ((abgr >> 16) & 0xFF) as f32 / 255.0;
-        if dark {
-            r = (r * 0.72 + 0.28).min(1.0);
-            g = (g * 0.72 + 0.28).min(1.0);
-            b = (b * 0.72 + 0.28).min(1.0);
-        }
-        return rgba(r, g, b, 1.0);
+fn is_shell_accent_prevalence() -> bool {
+    read_reg_dword(
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+        w!("ColorPrevalence"),
+    )
+    .map(|v| v != 0)
+    .unwrap_or(false)
+}
+
+fn is_border_accent_prevalence() -> bool {
+    read_reg_dword(
+        w!("Software\\Microsoft\\Windows\\DWM"),
+        w!("ColorPrevalence"),
+    )
+    .map(|v| v != 0)
+    .unwrap_or(false)
+}
+
+#[derive(Clone, Copy)]
+struct Win11AccentPalette {
+    base: D2D1_COLOR_F,
+    light1: D2D1_COLOR_F,
+    light2: D2D1_COLOR_F,
+    light3: D2D1_COLOR_F,
+    dark1: D2D1_COLOR_F,
+    dark2: D2D1_COLOR_F,
+}
+
+#[inline]
+fn winui_color_to_d2d(c: WinUiColor) -> D2D1_COLOR_F {
+    rgba(
+        c.R as f32 / 255.0,
+        c.G as f32 / 255.0,
+        c.B as f32 / 255.0,
+        1.0,
+    )
+}
+
+#[inline]
+fn d2d_to_colorref(c: D2D1_COLOR_F) -> u32 {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    r | (g << 8) | (b << 16)
+}
+
+fn get_win11_accent_palette() -> Win11AccentPalette {
+    if let Ok(ui) = UISettings::new()
+        && let (Ok(base), Ok(l1), Ok(l2), Ok(l3), Ok(d1), Ok(d2)) = (
+            ui.GetColorValue(UIColorType::Accent),
+            ui.GetColorValue(UIColorType::AccentLight1),
+            ui.GetColorValue(UIColorType::AccentLight2),
+            ui.GetColorValue(UIColorType::AccentLight3),
+            ui.GetColorValue(UIColorType::AccentDark1),
+            ui.GetColorValue(UIColorType::AccentDark2),
+        )
+    {
+        return Win11AccentPalette {
+            base: winui_color_to_d2d(base),
+            light1: winui_color_to_d2d(l1),
+            light2: winui_color_to_d2d(l2),
+            light3: winui_color_to_d2d(l3),
+            dark1: winui_color_to_d2d(d1),
+            dark2: winui_color_to_d2d(d2),
+        };
     }
-    if dark {
-        rgba(0.376, 0.804, 1.0, 1.0)
+
+    // Fallback to DWM AccentColor registry DWORD if WinRT UISettings is unavailable.
+    let base = if let Some(abgr) =
+        read_reg_dword(w!("Software\\Microsoft\\Windows\\DWM"), w!("AccentColor"))
+    {
+        rgba(
+            (abgr & 0xFF) as f32 / 255.0,
+            ((abgr >> 8) & 0xFF) as f32 / 255.0,
+            ((abgr >> 16) & 0xFF) as f32 / 255.0,
+            1.0,
+        )
     } else {
         rgba(0.0, 0.471, 0.831, 1.0)
+    };
+    let white = rgba(1.0, 1.0, 1.0, 1.0);
+    let black = rgba(0.0, 0.0, 0.0, 1.0);
+    Win11AccentPalette {
+        base,
+        light1: lerp_color(base, white, 0.22),
+        light2: lerp_color(base, white, 0.42),
+        light3: lerp_color(base, white, 0.62),
+        dark1: lerp_color(base, black, 0.14),
+        dark2: lerp_color(base, black, 0.28),
     }
 }
 
@@ -345,7 +421,10 @@ struct Palette {
     text_secondary: D2D1_COLOR_F,
     text_muted: D2D1_COLOR_F,
     accent: D2D1_COLOR_F,
+    accent_hover: D2D1_COLOR_F,
+    accent_press: D2D1_COLOR_F,
     accent_text: D2D1_COLOR_F,
+    dwm_border: Option<u32>,
     track_bg: D2D1_COLOR_F,
     success: D2D1_COLOR_F,
     warning: D2D1_COLOR_F,
@@ -385,7 +464,10 @@ fn lerp_palette(a: &Palette, b: &Palette, t: f32) -> Palette {
         text_secondary: lerp_color(a.text_secondary, b.text_secondary, t),
         text_muted: lerp_color(a.text_muted, b.text_muted, t),
         accent: lerp_color(a.accent, b.accent, t),
+        accent_hover: lerp_color(a.accent_hover, b.accent_hover, t),
+        accent_press: lerp_color(a.accent_press, b.accent_press, t),
         accent_text: lerp_color(a.accent_text, b.accent_text, t),
+        dwm_border: b.dwm_border,
         track_bg: lerp_color(a.track_bg, b.track_bg, t),
         success: lerp_color(a.success, b.success, t),
         warning: lerp_color(a.warning, b.warning, t),
@@ -442,7 +524,10 @@ fn build_palette(theme: ThemeMode, allow_glass: bool) -> Palette {
             text_secondary: fg,
             text_muted: fg,
             accent: ac,
+            accent_hover: ac,
+            accent_press: ac,
             accent_text: act,
+            dwm_border: None,
             track_bg: fg,
             success: fg,
             warning: fg,
@@ -452,67 +537,130 @@ fn build_palette(theme: ThemeMode, allow_glass: bool) -> Palette {
         };
     }
 
-    let accent = get_system_accent(dark);
+    let win_acc = get_win11_accent_palette();
+    let shell_tint = is_shell_accent_prevalence();
+    let border_accent = is_border_accent_prevalence();
+    let accent = if dark { win_acc.light2 } else { win_acc.dark1 };
+    let accent_hover = if dark { win_acc.light1 } else { win_acc.base };
+    let accent_press = if dark { win_acc.light3 } else { win_acc.dark2 };
     let accent_text = contrast_text_for(accent);
+    let dwm_border = border_accent.then(|| d2d_to_colorref(win_acc.base));
     if dark {
+        // Pure Windows 11 Dark Fluent 2 surfaces + optional Windows ColorPrevalence accent wash.
+        let (bg_top, bg_bot) = if transparent {
+            if shell_tint {
+                (
+                    rgba(win_acc.dark2.r, win_acc.dark2.g, win_acc.dark2.b, 0.24),
+                    rgba(win_acc.dark2.r, win_acc.dark2.g, win_acc.dark2.b, 0.10),
+                )
+            } else {
+                (rgba(1.0, 1.0, 1.0, 0.045), rgba(0.0, 0.0, 0.0, 0.0))
+            }
+        } else if shell_tint {
+            (
+                lerp_color(rgba(0.125, 0.125, 0.125, 1.0), win_acc.dark2, 0.28),
+                lerp_color(rgba(0.115, 0.115, 0.115, 1.0), win_acc.dark2, 0.18),
+            )
+        } else {
+            (
+                rgba(0.125, 0.125, 0.125, 1.0),
+                rgba(0.115, 0.115, 0.115, 1.0),
+            )
+        };
+        let window_rim = if border_accent {
+            rgba(
+                accent.r,
+                accent.g,
+                accent.b,
+                if transparent { 0.62 } else { 0.72 },
+            )
+        } else {
+            rgba(1.0, 1.0, 1.0, if transparent { 0.14 } else { 0.09 })
+        };
         Palette {
             dark: true,
             transparent,
             high_contrast: false,
-            // Pure alpha 0 exposes full Windows 11 Desktop Acrylic; atmospheric sheen is layered cleanly on top.
+            // Pure alpha 0 exposes full Windows 11 Desktop Acrylic; neutral/accent wash sits cleanly above.
             backdrop_tint: if transparent {
                 rgba(0.0, 0.0, 0.0, 0.0)
             } else {
-                rgba(0.118, 0.125, 0.145, 1.0)
+                rgba(0.125, 0.125, 0.125, 1.0)
             },
-            bg_grad_top: if transparent {
-                rgba(0.12, 0.15, 0.22, 0.20)
-            } else {
-                rgba(0.135, 0.145, 0.17, 1.0)
-            },
-            bg_grad_bottom: if transparent {
-                rgba(0.06, 0.08, 0.12, 0.07)
-            } else {
-                rgba(0.11, 0.118, 0.138, 1.0)
-            },
-            window_rim: rgba(1.0, 1.0, 1.0, if transparent { 0.16 } else { 0.10 }),
+            bg_grad_top: bg_top,
+            bg_grad_bottom: bg_bot,
+            window_rim,
             card_bg: if transparent {
-                rgba(1.0, 1.0, 1.0, 0.088)
+                rgba(1.0, 1.0, 1.0, 0.078)
             } else {
-                rgba(0.18, 0.19, 0.215, 1.0)
+                rgba(0.169, 0.169, 0.169, 1.0)
             },
             card_bottom_bg: if transparent {
-                rgba(1.0, 1.0, 1.0, 0.042)
+                rgba(1.0, 1.0, 1.0, 0.038)
             } else {
-                rgba(0.16, 0.168, 0.192, 1.0)
+                rgba(0.157, 0.157, 0.157, 1.0)
             },
-            card_border: rgba(1.0, 1.0, 1.0, 0.085),
-            card_top_edge: rgba(1.0, 1.0, 1.0, 0.19),
-            card_hover_top_edge: rgba(1.0, 1.0, 1.0, 0.30),
-            card_shadow: rgba(0.0, 0.0, 0.0, if transparent { 0.20 } else { 0.14 }),
+            card_border: rgba(1.0, 1.0, 1.0, 0.075),
+            card_top_edge: rgba(1.0, 1.0, 1.0, 0.16),
+            card_hover_top_edge: rgba(1.0, 1.0, 1.0, 0.28),
+            card_shadow: rgba(0.0, 0.0, 0.0, if transparent { 0.18 } else { 0.14 }),
             ctrl_bg: if transparent {
-                rgba(1.0, 1.0, 1.0, 0.072)
+                rgba(1.0, 1.0, 1.0, 0.065)
             } else {
-                rgba(0.22, 0.23, 0.26, 1.0)
+                rgba(0.212, 0.212, 0.212, 1.0)
             },
-            ctrl_hover: rgba(1.0, 1.0, 1.0, 0.135),
-            ctrl_press: rgba(1.0, 1.0, 1.0, 0.045),
-            ctrl_border: rgba(1.0, 1.0, 1.0, 0.11),
-            pill_glass_bg: rgba(1.0, 1.0, 1.0, if transparent { 0.14 } else { 0.18 }),
-            pill_glass_border: rgba(1.0, 1.0, 1.0, 0.22),
+            ctrl_hover: rgba(1.0, 1.0, 1.0, 0.12),
+            ctrl_press: rgba(1.0, 1.0, 1.0, 0.04),
+            ctrl_border: rgba(1.0, 1.0, 1.0, 0.10),
+            pill_glass_bg: rgba(1.0, 1.0, 1.0, if transparent { 0.13 } else { 0.17 }),
+            pill_glass_border: rgba(1.0, 1.0, 1.0, 0.20),
             text_primary: rgba(1.0, 1.0, 1.0, 0.96),
-            text_secondary: rgba(1.0, 1.0, 1.0, 0.72),
-            text_muted: rgba(1.0, 1.0, 1.0, 0.50),
+            text_secondary: rgba(1.0, 1.0, 1.0, 0.78),
+            text_muted: rgba(1.0, 1.0, 1.0, 0.54),
             accent,
+            accent_hover,
+            accent_press,
             accent_text,
+            dwm_border,
             track_bg: rgba(1.0, 1.0, 1.0, 0.19),
-            success: rgba(0.42, 0.87, 0.56, 1.0),
-            warning: rgba(0.99, 0.82, 0.36, 1.0),
-            glass_well_bg: rgba(1.0, 1.0, 1.0, if transparent { 0.14 } else { 0.10 }),
+            success: rgba(0.424, 0.796, 0.373, 1.0),
+            warning: rgba(0.988, 0.882, 0.0, 1.0),
+            glass_well_bg: rgba(1.0, 1.0, 1.0, if transparent { 0.12 } else { 0.09 }),
             divider: rgba(1.0, 1.0, 1.0, 0.08),
             scrollbar_thumb: rgba(1.0, 1.0, 1.0, 0.42),
         }
     } else {
+        // Pure Windows 11 Light Fluent 2 surfaces + optional Windows ColorPrevalence accent wash.
+        let (bg_top, bg_bot) = if transparent {
+            if shell_tint {
+                (
+                    rgba(win_acc.light3.r, win_acc.light3.g, win_acc.light3.b, 0.24),
+                    rgba(win_acc.light3.r, win_acc.light3.g, win_acc.light3.b, 0.09),
+                )
+            } else {
+                (rgba(1.0, 1.0, 1.0, 0.20), rgba(1.0, 1.0, 1.0, 0.06))
+            }
+        } else if shell_tint {
+            (
+                lerp_color(rgba(0.953, 0.953, 0.953, 1.0), win_acc.light3, 0.18),
+                lerp_color(rgba(0.945, 0.945, 0.945, 1.0), win_acc.light3, 0.10),
+            )
+        } else {
+            (
+                rgba(0.953, 0.953, 0.953, 1.0),
+                rgba(0.945, 0.945, 0.945, 1.0),
+            )
+        };
+        let window_rim = if border_accent {
+            rgba(
+                accent.r,
+                accent.g,
+                accent.b,
+                if transparent { 0.58 } else { 0.72 },
+            )
+        } else {
+            rgba(1.0, 1.0, 1.0, if transparent { 0.72 } else { 0.52 })
+        };
         Palette {
             dark: false,
             transparent,
@@ -520,54 +668,49 @@ fn build_palette(theme: ThemeMode, allow_glass: bool) -> Palette {
             backdrop_tint: if transparent {
                 rgba(0.0, 0.0, 0.0, 0.0)
             } else {
-                rgba(0.953, 0.957, 0.969, 1.0)
+                rgba(0.953, 0.953, 0.953, 1.0)
             },
-            bg_grad_top: if transparent {
-                rgba(1.0, 1.0, 1.0, 0.26)
-            } else {
-                rgba(0.97, 0.976, 0.988, 1.0)
-            },
-            bg_grad_bottom: if transparent {
-                rgba(0.94, 0.965, 1.0, 0.10)
-            } else {
-                rgba(0.94, 0.948, 0.962, 1.0)
-            },
-            window_rim: rgba(1.0, 1.0, 1.0, if transparent { 0.78 } else { 0.55 }),
+            bg_grad_top: bg_top,
+            bg_grad_bottom: bg_bot,
+            window_rim,
             card_bg: if transparent {
-                rgba(1.0, 1.0, 1.0, 0.62)
+                rgba(1.0, 1.0, 1.0, 0.60)
             } else {
                 rgba(1.0, 1.0, 1.0, 0.96)
             },
             card_bottom_bg: if transparent {
                 rgba(1.0, 1.0, 1.0, 0.42)
             } else {
-                rgba(0.985, 0.988, 0.994, 0.96)
+                rgba(0.985, 0.985, 0.985, 0.96)
             },
-            card_border: rgba(0.0, 0.0, 0.0, 0.068),
-            card_top_edge: rgba(1.0, 1.0, 1.0, 0.92),
+            card_border: rgba(0.0, 0.0, 0.0, 0.065),
+            card_top_edge: rgba(1.0, 1.0, 1.0, 0.90),
             card_hover_top_edge: rgba(1.0, 1.0, 1.0, 1.0),
-            card_shadow: rgba(0.04, 0.08, 0.16, if transparent { 0.075 } else { 0.06 }),
+            card_shadow: rgba(0.0, 0.0, 0.0, if transparent { 0.065 } else { 0.055 }),
             ctrl_bg: if transparent {
                 rgba(1.0, 1.0, 1.0, 0.62)
             } else {
-                rgba(0.98, 0.985, 0.99, 1.0)
+                rgba(0.985, 0.985, 0.985, 1.0)
             },
-            ctrl_hover: rgba(1.0, 1.0, 1.0, 0.86),
-            ctrl_press: rgba(0.95, 0.96, 0.98, 0.46),
+            ctrl_hover: rgba(1.0, 1.0, 1.0, 0.85),
+            ctrl_press: rgba(0.95, 0.95, 0.95, 0.48),
             ctrl_border: rgba(0.0, 0.0, 0.0, 0.085),
-            pill_glass_bg: rgba(1.0, 1.0, 1.0, if transparent { 0.82 } else { 0.96 }),
-            pill_glass_border: rgba(1.0, 1.0, 1.0, 0.94),
-            text_primary: rgba(0.08, 0.09, 0.11, 0.95),
-            text_secondary: rgba(0.08, 0.09, 0.11, 0.66),
-            text_muted: rgba(0.08, 0.09, 0.11, 0.46),
+            pill_glass_bg: rgba(1.0, 1.0, 1.0, if transparent { 0.80 } else { 0.96 }),
+            pill_glass_border: rgba(1.0, 1.0, 1.0, 0.92),
+            text_primary: rgba(0.0, 0.0, 0.0, 0.895),
+            text_secondary: rgba(0.0, 0.0, 0.0, 0.61),
+            text_muted: rgba(0.0, 0.0, 0.0, 0.45),
             accent,
+            accent_hover,
+            accent_press,
             accent_text,
+            dwm_border,
             track_bg: rgba(0.0, 0.0, 0.0, 0.14),
-            success: rgba(0.06, 0.49, 0.06, 1.0),
-            warning: rgba(0.62, 0.36, 0.0, 1.0),
-            glass_well_bg: rgba(1.0, 1.0, 1.0, if transparent { 0.60 } else { 0.86 }),
+            success: rgba(0.059, 0.482, 0.059, 1.0),
+            warning: rgba(0.616, 0.365, 0.0, 1.0),
+            glass_well_bg: rgba(1.0, 1.0, 1.0, if transparent { 0.58 } else { 0.86 }),
             divider: rgba(0.0, 0.0, 0.0, 0.065),
-            scrollbar_thumb: rgba(0.08, 0.10, 0.14, 0.36),
+            scrollbar_thumb: rgba(0.0, 0.0, 0.0, 0.36),
         }
     }
 }
@@ -595,6 +738,13 @@ fn apply_dwm_airy_backdrop(hwnd: HWND, pal: &Palette) -> bool {
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             &dark_mode as *const _ as *const c_void,
             size_of::<BOOL>() as u32,
+        );
+        let border_col: u32 = pal.dwm_border.unwrap_or(DWMWA_COLOR_DEFAULT);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border_col as *const _ as *const c_void,
+            size_of::<u32>() as u32,
         );
         let res = DwmSetWindowAttribute(
             hwnd,
@@ -1439,14 +1589,31 @@ impl AppState {
         let mut out = FrameUpdates::default();
         let motion = self.effective_motion();
 
-        // 1. Flyout open / close slide + alpha
+        // 1. Flyout open / close slide (crisp ~110 ms Fluent 2 Exit, never fading text ahead of Acrylic)
         if self.flyout_visible || self.flyout_closing {
             let was_active = self.flyout_open.is_active() || self.flyout_closing;
-            let still = self.flyout_open.step(dt, motion);
+            let still = if self.flyout_closing {
+                if motion == MotionStyle::Off {
+                    self.flyout_open.snap(0.0);
+                    false
+                } else {
+                    let next = (self.flyout_open.value - dt.clamp(0.0, MAX_DT) / 0.110).max(0.0);
+                    self.flyout_open.snap(next);
+                    if next > 0.001 {
+                        self.flyout_open.set_target(0.0);
+                        true
+                    } else {
+                        self.flyout_open.snap(0.0);
+                        false
+                    }
+                }
+            } else {
+                self.flyout_open.step(dt, motion)
+            };
             if was_active {
                 let t = self.flyout_open.value.clamp(0.0, 1.0);
                 let slide_px = popup_offset(t, self.dpi_scale, false, motion);
-                let hide = self.flyout_closing && !still && t <= 0.01;
+                let hide = self.flyout_closing && !still;
                 if hide {
                     self.flyout_visible = false;
                     self.flyout_closing = false;
@@ -1455,11 +1622,7 @@ impl AppState {
                 out.flyout = Some(WindowAnimUpdate {
                     x: self.flyout_anchor_x,
                     y: self.flyout_anchor_y.saturating_add(slide_px),
-                    alpha: if hide {
-                        0
-                    } else {
-                        (t * 255.0).round().clamp(1.0, 255.0) as u8
-                    },
+                    alpha: if hide { 0 } else { 255 },
                     hide,
                 });
                 if !hide {
@@ -1468,16 +1631,33 @@ impl AppState {
             }
         }
 
-        // 2. OSD open / close + smooth progress bar
+        // 2. OSD open / close + smooth progress bar (crisp ~150 ms layered alpha exit)
         if self.osd_visible || self.osd_closing {
             let was_open_active = self.osd_open.is_active() || self.osd_closing;
-            let still_open = self.osd_open.step(dt, motion);
+            let still_open = if self.osd_closing {
+                if motion == MotionStyle::Off {
+                    self.osd_open.snap(0.0);
+                    false
+                } else {
+                    let next = (self.osd_open.value - dt.clamp(0.0, MAX_DT) / 0.150).max(0.0);
+                    self.osd_open.snap(next);
+                    if next > 0.001 {
+                        self.osd_open.set_target(0.0);
+                        true
+                    } else {
+                        self.osd_open.snap(0.0);
+                        false
+                    }
+                }
+            } else {
+                self.osd_open.step(dt, motion)
+            };
             let prog_moved = self.osd_progress_anim.is_active();
             self.osd_progress_anim.step(dt, motion);
             if was_open_active {
                 let t = self.osd_open.value.clamp(0.0, 1.0);
                 let slide_px = popup_offset(t, self.osd_scale, true, motion);
-                let hide = self.osd_closing && !still_open && t <= 0.01;
+                let hide = self.osd_closing && !still_open;
                 if hide {
                     self.osd_visible = false;
                     self.osd_hide_at = None;
@@ -1783,6 +1963,8 @@ impl AppState {
         let theme_changed = self.pal_target.dark != next_pal.dark
             || self.pal_target.transparent != next_pal.transparent
             || self.pal_target.high_contrast != next_pal.high_contrast
+            || self.pal_target.dwm_border != next_pal.dwm_border
+            || (self.pal_target.bg_grad_top.a - next_pal.bg_grad_top.a).abs() > 0.01
             || (self.pal_target.accent.r - next_pal.accent.r).abs() > 0.01
             || (self.pal_target.accent.g - next_pal.accent.g).abs() > 0.01
             || (self.pal_target.accent.b - next_pal.accent.b).abs() > 0.01;
@@ -2935,17 +3117,9 @@ impl AppState {
         let (bg, fg, border) = if pal.high_contrast && (accent_primary || active_pill || hovered) {
             (pal.accent, pal.accent_text, pal.ctrl_border)
         } else if accent_primary {
-            let mut b_hover = pal.accent;
-            b_hover.r = (b_hover.r * 1.10 + 0.04).min(1.0);
-            b_hover.g = (b_hover.g * 1.10 + 0.04).min(1.0);
-            b_hover.b = (b_hover.b * 1.10 + 0.04).min(1.0);
-            let mut b = lerp_color(pal.accent, b_hover, ht);
+            let mut b = lerp_color(pal.accent, pal.accent_hover, ht);
             if pt > 0.01 {
-                b = lerp_color(
-                    b,
-                    rgba(b.r * 0.88, b.g * 0.88, b.b * 0.88, b.a),
-                    pt.min(1.0),
-                );
+                b = lerp_color(b, pal.accent_press, pt.min(1.0));
             }
             (b, contrast_text_for(b), rgba(1.0, 1.0, 1.0, 0.26))
         } else if active_pill {
@@ -3359,7 +3533,7 @@ impl AppState {
             self.flyout_open.value.clamp(0.0, 1.0)
         };
         let base_xf = if motion != MotionStyle::Off && (1.0 - open_t).abs() > 0.002 {
-            let s = 0.972 + 0.028 * fluent_decelerate(open_t);
+            let s = 0.986 + 0.014 * fluent_decelerate(open_t);
             Self::mat_scale_about(s, FLYOUT_W * 0.5, rt_h * 0.5)
         } else {
             Matrix3x2::identity()
@@ -3368,11 +3542,11 @@ impl AppState {
         self.hit_transform = base_xf;
         unsafe {
             rt.BeginDraw();
-            rt.SetTransform(&base_xf);
+            rt.SetTransform(&Matrix3x2::identity());
             rt.Clear(Some(&pal.backdrop_tint));
         }
 
-        // Feather-light atmospheric wash over live Windows 11 Desktop Acrylic + crystalline 1px outer rim
+        // Keep atmospheric wash and 1px outer rim locked flush to the DWM Acrylic window bounds.
         if !pal.high_contrast {
             Self::draw_linear_gradient_round_fill(
                 &rt,
@@ -3390,6 +3564,9 @@ impl AppState {
                 pal.window_rim,
                 1.0,
             );
+        }
+        unsafe {
+            rt.SetTransform(&base_xf);
         }
 
         let pad = 14.0;
@@ -4731,10 +4908,9 @@ impl AppState {
             }
         }
 
-        if rt
-            .finish(if pal.transparent { open_t } else { 1.0 })
-            .is_err()
-        {
+        // Keep DirectComposition foreground opacity unified (1.0) with the DWM Acrylic backdrop
+        // so text never vanishes ahead of the glass pane during open/close transitions.
+        if rt.finish(1.0).is_err() {
             unsafe {
                 OutputDebugStringW(w!("LumaWin: presentation failed\n"));
             }
@@ -5509,7 +5685,7 @@ unsafe extern "system" fn flyout_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             }
             LRESULT(0)
         }
-        WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE => {
+        WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
             unsafe {
                 let _ = SetTimer(Some(hwnd), TIMER_SETTINGS, 100, None);
             }

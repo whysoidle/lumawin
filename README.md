@@ -38,7 +38,7 @@
 
 ```powershell
 .\scripts\build.ps1
-# Результат: dist\LumaWin.exe и dist\LumaWin-0.3.0-windows-x64.zip
+# Результат: dist\LumaWin.exe и dist\LumaWin-0.3.1-windows-x64.zip
 ```
 
 Или напрямую через Cargo:
