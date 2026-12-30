@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.0] - 2026-12-30 (build 3)
+### Added & Changed
+- **Windows 11 Airy Glass Islands & True Desktop Acrylic:** Cleared Direct2D backdrop to pure alpha `0.0` over `DWMSBT_TRANSIENTWINDOW` with a feather-light vertical atmospheric wash and crystalline `1 px` outer rim, letting real Windows 11 Desktop Acrylic shine through cleanly. Upgraded all section cards to floating Airy Glass Islands with vertical glass gradients, soft ambient shadows, `1 px` top specular highlights (`ControlElevationBorder`), `Rise to Meet Pointer` hover lift, and clipped pointer-following radial glass sheen.
+- **Fluid 60/120+ Hz Motion Engine (`src/anim.rs`):** Added interruptible springs and smoothing, compositor pacing via `DwmFlush` and blocking `GetMessageW` when the UI settles.
+- **Signature Windows 11 + Smooth Micro-Animations:**
+  - Interruptible slide and scale with DirectComposition opacity on the Acrylic flyout. The click-through OSD uses `WS_EX_LAYERED` with an opaque base and window-level alpha.
+  - Point-of-Contact radial glass glow expanding from exact click coordinates inside buttons and rows, tactile press compression + spring release, and `360°` spin on Refresh + subtle header orb hop.
+  - Flowing segmented 3-Tab bar with velocity-stretched `3 px` Windows 11 accent pill, directional horizontal tab slide + fade, and sliding Monitor Selector glass pill.
+  - Physical Windows 11 `ToggleSwitch` (spring thumb glide + pointer-down horizontal stretch + track color crossfade) and concentric `Slider` thumb (expanding hover dot, contracting drag dot + accent halo).
+  - Smooth inertial scrolling, top/bottom `14 px` scroll edge-fades, and auto-hiding thin-to-capsule Windows 11 overlay scrollbar.
+  - Smooth `Inline InfoBar` toast reveal with calm `Ambient Attention Pulse` halo on warnings, smooth OSD progress bar interpolation, and smooth `Light ↔ Dark` palette crossfading.
+- **Motion Profiles & Accessibility:** Added configurable `MotionStyle` (`Fluid` / `Calm` / `Off`) in header pill, tray context menu, and `config.json`, automatically honoring Windows `SPI_GETCLIENTAREAANIMATION` ("Animation Effects"), `EnableTransparency = 0`, and `High Contrast`.
+- Added regression tests for motion profiles, high-refresh convergence, interrupted transitions, idle wakeups, coordinate mapping and nested Direct2D layers.
+
 ## [0.2.0] - 2026-12-30 (build 2)
 ### Changed
 - **100% Pure Rust Rewrite:** Replaced all C++ native modules (`win_display.cpp`, `win_wallpaper.cpp`, `win_ui.cpp`, `win_native.h`) and the C FFI bridge (`bridge.rs`) with pure Rust implementations (`src/win_display.rs`, `src/win_wallpaper.rs`, `src/win_ui.rs`) using Microsoft's official `windows` crate (`0.61`).

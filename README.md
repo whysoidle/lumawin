@@ -3,8 +3,10 @@
 Лёгкая нативная утилита для **Windows 11 System Tray** на **100% чистом Rust** (официальный крейт Microsoft `windows`: Win32 / DWM / Direct2D / DirectWrite / DXVA2 / Media Foundation), объединяющая аппаратные живые обои и полноценное управление мониторами (родной брат **LumaBar** и ультралёгкая замена Twinkle Tray + Wallpaper Engine + Monitorian).
 
 - **Стек:** **100% Rust (`edition = 2024`, 0 строк C/C++)** — один портативный `LumaWin.exe` без Electron, WebView2 и сторонних рантаймов
-- **Дизайн:** **Windows 11 Fluent 2 & Airy Glass** — настоящий DWM `Acrylic`, воздушные полупрозрачные карточки с тонкой `1 px` световой кромкой, авто-адаптация иконки в трее к `SystemUsesLightTheme`, поддержка `Light / Dark / System`, `Per-Monitor DPI v2`, `EnableTransparency = 0` и `High Contrast`
+- **Дизайн и анимации:** **Windows 11 Fluent 2 & Airy Glass Islands** — кристальный DWM `Acrylic` с плавающими стеклянными «островами» (`Rise to Meet Pointer`, верхний световой блик `1 px`, контактное свечение из точки клика), анимации через DirectComposition, DXGI и `DwmFlush` с остановкой отрисовки в покое, профили движения **`Плавная / Спокойная / Выкл`** (`Fluid / Calm / Off`), авто-адаптация иконки в трее к `SystemUsesLightTheme`, поддержка `Light / Dark / System`, `Per-Monitor DPI v2`, `SPI_GETCLIENTAREAANIMATION`, `EnableTransparency = 0` и `High Contrast`
 - **Язык интерфейса:** автоматическое переключение **Русский / English** по языку Windows
+
+При высокой контрастности, отключённой прозрачности или недоступности композиции панель использует сплошной фон. Когда движение завершается, интерфейс ожидает сообщения Windows. Воспроизведение видео и проверка автопаузы могут продолжаться в фоне.
 
 ## Возможности
 
@@ -26,7 +28,7 @@
 - **Умная автопауза**: при полноэкранных играх/приложениях (`D3D` и borderless fullscreen), при работе от батареи и при блокировке экрана (`WTSRegisterSessionNotification`).
 
 ### Глобальные горячие клавиши и OSD
-- `Ctrl+Alt+↑` / `Ctrl+Alt+↓` — яркость `±5%` на мониторе под курсором (или на всех при включённой синхронизации) с воздушным **Acrylic OSD HUD**.
+- `Ctrl+Alt+↑` / `Ctrl+Alt+↓` — яркость `±5%` на мониторе под курсором (или на всех при включённой синхронизации) с **OSD HUD** с непрозрачной основой и сквозными кликами.
 - `Ctrl+Alt+1` / `2` / `3` — пресеты `День` / `Вечер` / `Игры`.
 - `Ctrl+Alt+L` — открыть/скрыть панель LumaWin.
 
@@ -36,7 +38,7 @@
 
 ```powershell
 .\scripts\build.ps1
-# Результат: dist\LumaWin.exe и dist\LumaWin-0.2.0-windows-x64.zip
+# Результат: dist\LumaWin.exe и dist\LumaWin-0.3.0-windows-x64.zip
 ```
 
 Или напрямую через Cargo:

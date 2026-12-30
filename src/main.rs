@@ -3,6 +3,8 @@
     windows_subsystem = "windows"
 )]
 
+#[cfg(any(windows, test))]
+mod anim;
 mod config;
 mod engine;
 mod i18n;
@@ -12,6 +14,8 @@ mod ui_state;
 
 #[cfg(target_os = "windows")]
 mod win_display;
+#[cfg(target_os = "windows")]
+mod win_surface;
 #[cfg(target_os = "windows")]
 mod win_ui;
 #[cfg(target_os = "windows")]

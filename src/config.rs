@@ -41,6 +41,40 @@ impl ThemeMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotionStyle {
+    Fluid,
+    Calm,
+    Off,
+}
+
+impl MotionStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fluid => "fluid",
+            Self::Calm => "calm",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "calm" => Self::Calm,
+            "off" | "none" | "reduced" => Self::Off,
+            _ => Self::Fluid,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn next(self) -> Self {
+        match self {
+            Self::Fluid => Self::Calm,
+            Self::Calm => Self::Off,
+            Self::Off => Self::Fluid,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WallpaperFit {
     Fill,
     Fit,
@@ -192,6 +226,7 @@ impl DisplayProfile {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
     pub theme: ThemeMode,
+    pub motion_style: MotionStyle,
     pub sync_brightness: bool,
     pub pause_on_fullscreen: bool,
     pub pause_on_battery: bool,
@@ -207,6 +242,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme: ThemeMode::System,
+            motion_style: MotionStyle::Fluid,
             sync_brightness: false,
             pause_on_fullscreen: true,
             pause_on_battery: true,
@@ -266,6 +302,13 @@ impl AppConfig {
         let mut out = String::with_capacity(2048);
         out.push_str("{\n");
         push_kv_str(&mut out, 2, "theme", self.theme.as_str(), true);
+        push_kv_str(
+            &mut out,
+            2,
+            "motion_style",
+            self.motion_style.as_str(),
+            true,
+        );
         push_kv_bool(&mut out, 2, "sync_brightness", self.sync_brightness, true);
         push_kv_bool(
             &mut out,
@@ -349,6 +392,9 @@ impl AppConfig {
 
         if let Some(s) = obj.get("theme").and_then(JsonVal::as_str) {
             cfg.theme = ThemeMode::from_str(s);
+        }
+        if let Some(s) = obj.get("motion_style").and_then(JsonVal::as_str) {
+            cfg.motion_style = MotionStyle::from_str(s);
         }
         if let Some(b) = obj.get("sync_brightness").and_then(JsonVal::as_bool) {
             cfg.sync_brightness = b;
@@ -809,6 +855,7 @@ mod tests {
     fn json_roundtrip_preserves_windows_paths_and_cyrillic() {
         let mut cfg = AppConfig {
             theme: ThemeMode::Dark,
+            motion_style: MotionStyle::Calm,
             sync_brightness: true,
             active_preset: Some(PresetKind::Gaming),
             ..Default::default()
@@ -833,6 +880,7 @@ mod tests {
         let json = cfg.to_json();
         let parsed = AppConfig::from_json(&json).expect("parse roundtrip");
         assert_eq!(parsed.theme, ThemeMode::Dark);
+        assert_eq!(parsed.motion_style, MotionStyle::Calm);
         assert!(parsed.sync_brightness);
         assert_eq!(parsed.active_preset, Some(PresetKind::Gaming));
         let pd = parsed.displays.get(r"\\.\DISPLAY1").expect("display");
@@ -873,5 +921,22 @@ mod tests {
         }
         let deep = format!("{{\"x\":{}0{}}}", "[".repeat(5000), "]".repeat(5000));
         assert!(AppConfig::from_json(&deep).is_err());
+    }
+
+    #[test]
+    fn motion_profiles_roundtrip_and_old_configs_default_to_fluid() {
+        let mut config = AppConfig::from_json(r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(config.motion_style, MotionStyle::Fluid);
+        for style in [MotionStyle::Fluid, MotionStyle::Calm, MotionStyle::Off] {
+            config.motion_style = style;
+            assert_eq!(
+                AppConfig::from_json(&config.to_json())
+                    .unwrap()
+                    .motion_style,
+                style
+            );
+        }
+        assert_eq!(MotionStyle::Off.next(), MotionStyle::Fluid);
+        assert_eq!(MotionStyle::from_str(" REDUCED "), MotionStyle::Off);
     }
 }

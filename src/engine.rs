@@ -4,7 +4,9 @@
 //! sub-zero dimming + Color LUT gamma ramps, Day/Evening/Gaming presets,
 //! auto-pause live wallpapers, OSD HUD notifications, and persistent config.
 
-use crate::config::{AppConfig, DisplayMode, DisplayProfile, PresetKind, ThemeMode, WallpaperFit};
+use crate::config::{
+    AppConfig, DisplayMode, DisplayProfile, MotionStyle, PresetKind, ThemeMode, WallpaperFit,
+};
 use crate::i18n::tr;
 use crate::lut::{GammaRamp, LutParams};
 
@@ -46,6 +48,7 @@ pub struct EngineSnapshot {
     pub is_locked: bool,
     pub is_fullscreen_active: bool,
     pub theme: ThemeMode,
+    pub motion_style: MotionStyle,
     pub sync_brightness: bool,
     pub pause_on_fullscreen: bool,
     pub pause_on_battery: bool,
@@ -276,6 +279,7 @@ impl<B: DisplayBackend> LumaEngine<B> {
             is_locked: self.is_locked,
             is_fullscreen_active: any_fs,
             theme: self.config.theme,
+            motion_style: self.config.motion_style,
             sync_brightness: self.config.sync_brightness,
             pause_on_fullscreen: self.config.pause_on_fullscreen,
             pause_on_battery: self.config.pause_on_battery,
@@ -718,6 +722,11 @@ impl<B: DisplayBackend> LumaEngine<B> {
 
     pub fn set_theme(&mut self, theme: ThemeMode) {
         self.config.theme = theme;
+        self.persist();
+    }
+
+    pub fn set_motion_style(&mut self, motion_style: MotionStyle) {
+        self.config.motion_style = motion_style;
         self.persist();
     }
 
