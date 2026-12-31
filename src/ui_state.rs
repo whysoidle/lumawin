@@ -1,6 +1,12 @@
 //! STA callbacks can synchronously re-enter the message loop. Keep the app
 //! borrow local to a state update, then execute owned work without any guard.
+use crate::{
+    anim::{MAX_DT, TimedTransition},
+    config::MotionStyle,
+    layout::SlideEdge,
+};
 use std::cell::RefCell;
+use std::time::Instant;
 
 pub(super) struct UiCell<T> {
     state: RefCell<Option<T>>,
@@ -69,12 +75,6 @@ pub(super) fn next_focus(index: Option<usize>, count: usize, reverse: bool) -> O
     })
 }
 
-use crate::{
-    anim::{MAX_DT, Spring},
-    config::MotionStyle,
-};
-use std::time::Instant;
-
 #[derive(Default)]
 pub(super) struct FrameClock(Option<Instant>);
 impl FrameClock {
@@ -89,18 +89,102 @@ impl FrameClock {
     }
 }
 
-pub(super) fn popup_active(visible: bool, closing: bool, open: &Spring, progress: bool) -> bool {
-    closing || (visible && (open.is_active() || progress))
+/// Interruptible popup open/close state with generation guard so a stale close
+/// completion can never hide a reopened panel (Sections 8.2 & 11).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PopupState {
+    pub visible: bool,
+    pub closing: bool,
+    pub generation: u64,
+    pub transition: TimedTransition,
+    pub edge: SlideEdge,
 }
 
-pub(super) fn popup_offset(open: f32, scale: f32, osd: bool, motion: MotionStyle) -> i32 {
-    // One trajectory in both directions. Reversing must not jump to a
-    // different height or reset the spring's velocity.
-    if motion == MotionStyle::Off {
-        return 0;
+impl PopupState {
+    pub const fn new(duration_in: f32, duration_out: f32) -> Self {
+        Self {
+            visible: false,
+            closing: false,
+            generation: 0,
+            transition: TimedTransition::new(0.0, duration_in, duration_out),
+            edge: SlideEdge::Bottom,
+        }
     }
-    let distance = if osd { 10.0 } else { 14.0 };
-    ((1.0 - open.clamp(0.0, 1.0)) * scale * distance).round() as i32
+
+    pub fn begin_open(&mut self, edge: SlideEdge, motion: MotionStyle) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.visible = true;
+        self.closing = false;
+        self.edge = edge;
+        if motion == MotionStyle::Off {
+            self.transition.snap(1.0);
+        } else {
+            self.transition.set_target(1.0);
+        }
+        self.generation
+    }
+
+    pub fn begin_close(&mut self, motion: MotionStyle) -> Option<u64> {
+        if !self.visible || self.closing {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        if motion == MotionStyle::Off {
+            self.visible = false;
+            self.closing = false;
+            self.transition.snap(0.0);
+        } else {
+            self.closing = true;
+            self.transition.set_target(0.0);
+        }
+        Some(self.generation)
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.closing || (self.visible && self.transition.is_active())
+    }
+
+    /// Returns `true` when closing just finished and the native HWND should hide.
+    pub fn step(&mut self, dt: f32, motion: MotionStyle) -> bool {
+        if !self.visible && !self.closing {
+            return false;
+        }
+        let still = self.transition.step(dt, motion);
+        if self.closing && !still {
+            self.visible = false;
+            self.closing = false;
+            self.transition.snap(0.0);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Displacement `(dx_px, dy_px)` for Flyout/OSD emergence (Section 8.1: max 8 DIP from anchor).
+pub(super) fn popup_slide_px(
+    eased: f32,
+    scale: f32,
+    edge: SlideEdge,
+    motion: MotionStyle,
+) -> (i32, i32) {
+    if motion == MotionStyle::Off {
+        return (0, 0);
+    }
+    let dist = ((1.0 - eased.clamp(0.0, 1.0)) * 8.0 * scale).round() as i32;
+    match edge {
+        SlideEdge::Bottom => (0, dist),
+        SlideEdge::Top => (0, -dist),
+        SlideEdge::Left => (-dist, 0),
+        SlideEdge::Right => (dist, 0),
+    }
+}
+
+/// Precision touchpad sends fine sub-`WHEEL_DELTA` increments; avoid double-smoothing (Section 8.2).
+#[inline]
+pub(super) fn is_precision_wheel(delta: f32) -> bool {
+    let abs = delta.abs();
+    abs > 0.0 && (abs < 119.5 || (abs % 120.0).abs() > 0.5)
 }
 
 pub(super) fn scrollbar_thumb(view: f32, content: f32) -> f32 {
@@ -108,13 +192,10 @@ pub(super) fn scrollbar_thumb(view: f32, content: f32) -> f32 {
     (view * view / content.max(view).max(1.0)).clamp(24.0_f32.min(available), available)
 }
 
-pub(super) fn content_x(x: f32, slide: f32, scrollable: bool) -> f32 {
-    if scrollable { x - slide } else { x }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::anim::{DURATION_FLYOUT_IN, DURATION_FLYOUT_OUT};
     use std::rc::Rc;
 
     #[test]
@@ -191,35 +272,77 @@ mod tests {
     }
 
     #[test]
-    fn hidden_osd_progress_does_not_keep_flyout_alive() {
-        let mut open = Spring::smooth_layout(0.0);
-        assert!(!popup_active(false, false, &open, true));
-        assert!(popup_active(true, true, &open, false));
-        open.set_target(1.0);
-        assert!(popup_active(true, false, &open, false));
-        open.step(0.0, MotionStyle::Off);
-        assert!(!popup_active(true, false, &open, false));
+    fn reopen_during_close_invalidates_stale_close_and_keeps_position() {
+        let mut pop = PopupState::new(DURATION_FLYOUT_IN, DURATION_FLYOUT_OUT);
+        let g1 = pop.begin_open(SlideEdge::Bottom, MotionStyle::Fluid);
+        for _ in 0..30 {
+            pop.step(0.01, MotionStyle::Fluid);
+        }
+        assert!(!pop.is_animating());
+        let g_close = pop.begin_close(MotionStyle::Fluid).unwrap();
+        assert_ne!(g_close, g1);
+        assert!(!pop.step(0.05, MotionStyle::Fluid));
+        let mid = pop.transition.raw();
+        assert!(mid > 0.3 && mid < 0.7, "mid={mid}");
+
+        // Reopen mid-close: generation advances, closing clears, position does not jump!
+        let g_reopen = pop.begin_open(SlideEdge::Bottom, MotionStyle::Fluid);
+        assert_ne!(g_reopen, g_close);
+        assert!(pop.visible && !pop.closing);
+        assert_eq!(pop.transition.raw(), mid);
+        for _ in 0..25 {
+            assert!(!pop.step(0.01, MotionStyle::Fluid));
+        }
+        assert!(pop.visible);
+        assert_eq!(pop.transition.raw(), 1.0);
     }
 
     #[test]
-    fn reverse_at_new_dpi_preserves_current_top() {
-        let mut open = Spring::smooth_layout(1.0);
-        open.set_target(0.0);
-        open.step(0.05, MotionStyle::Fluid);
-        let anchor = -410 - popup_offset(open.value, 2.0, false, MotionStyle::Fluid);
-        open.set_target(1.0);
+    fn popup_slide_stays_within_8_dip_and_distinguishes_precision_scroll() {
         assert_eq!(
-            anchor + popup_offset(open.value, 2.0, false, MotionStyle::Fluid),
-            -410
+            popup_slide_px(0.0, 1.5, SlideEdge::Bottom, MotionStyle::Fluid),
+            (0, 12)
         );
-        assert_eq!(popup_offset(0.5, 2.0, true, MotionStyle::Off), 0);
+        assert_eq!(
+            popup_slide_px(0.0, 1.0, SlideEdge::Top, MotionStyle::Fluid),
+            (0, -8)
+        );
+        assert_eq!(
+            popup_slide_px(0.0, 2.0, SlideEdge::Bottom, MotionStyle::Off),
+            (0, 0)
+        );
+        assert!(!is_precision_wheel(120.0));
+        assert!(!is_precision_wheel(-240.0));
+        assert!(is_precision_wheel(18.0));
+        assert!(is_precision_wheel(-45.0));
     }
 
     #[test]
-    fn tiny_scroll_tracks_and_translated_hit_coordinates() {
+    fn tiny_scroll_tracks_never_panic() {
         assert_eq!(scrollbar_thumb(20.0, 400.0), 12.0);
         assert_eq!(scrollbar_thumb(180.0, 900.0), 36.0);
-        assert_eq!(content_x(43.0, 22.0, true), 21.0);
-        assert_eq!(content_x(43.0, 22.0, false), 43.0);
+    }
+}
+
+/// Reveal keyboard focus at once, including the 2 DIP ring and its gap.
+/// An oversized control aligns its leading edge rather than oscillating.
+pub(super) fn reveal(offset: f32, max: f32, start: f32, end: f32, top: f32, bottom: f32) -> f32 {
+    let delta = if start < top + 4. || end - start > bottom - top - 8. {
+        start - top - 4.
+    } else {
+        (end - bottom + 4.).max(0.)
+    };
+    (offset + delta).clamp(0., max.max(0.))
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+    #[test]
+    fn reveal_handles_both_scroll_origins_and_oversized_controls() {
+        assert_eq!(reveal(0., 300., 250., 304., 60., 260.), 48.);
+        assert_eq!(reveal(60., 300., 20., 80., 60., 260.), 16.);
+        assert_eq!(reveal(10., 300., 64., 364., 60., 260.), 10.);
+        assert_eq!(reveal(0., 100., 190., 290., 60., 100.), 100.);
     }
 }

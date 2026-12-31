@@ -8,7 +8,11 @@ mod anim;
 mod config;
 mod engine;
 mod i18n;
+#[cfg(any(windows, test))]
+mod layout;
 mod lut;
+#[cfg(any(windows, test))]
+mod theme;
 #[cfg(any(windows, test))]
 mod ui_state;
 
@@ -18,6 +22,8 @@ mod win_display;
 mod win_surface;
 #[cfg(target_os = "windows")]
 mod win_ui;
+#[cfg(target_os = "windows")]
+mod win_uia;
 #[cfg(target_os = "windows")]
 mod win_wallpaper;
 

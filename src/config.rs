@@ -227,6 +227,8 @@ impl DisplayProfile {
 pub struct AppConfig {
     pub theme: ThemeMode,
     pub motion_style: MotionStyle,
+    pub use_transparency: bool,
+    pub window_bounds: Option<[i32; 4]>,
     pub sync_brightness: bool,
     pub pause_on_fullscreen: bool,
     pub pause_on_battery: bool,
@@ -243,6 +245,8 @@ impl Default for AppConfig {
         Self {
             theme: ThemeMode::System,
             motion_style: MotionStyle::Fluid,
+            use_transparency: true,
+            window_bounds: None,
             sync_brightness: false,
             pause_on_fullscreen: true,
             pause_on_battery: true,
@@ -309,6 +313,13 @@ impl AppConfig {
             self.motion_style.as_str(),
             true,
         );
+        push_kv_bool(&mut out, 2, "use_transparency", self.use_transparency, true);
+        match self.window_bounds {
+            Some([x, y, w, h]) => {
+                out.push_str(&format!("  \"window_bounds\": [{x}, {y}, {w}, {h}],\n"))
+            }
+            None => out.push_str("  \"window_bounds\": null,\n"),
+        }
         push_kv_bool(&mut out, 2, "sync_brightness", self.sync_brightness, true);
         push_kv_bool(
             &mut out,
@@ -395,6 +406,24 @@ impl AppConfig {
         }
         if let Some(s) = obj.get("motion_style").and_then(JsonVal::as_str) {
             cfg.motion_style = MotionStyle::from_str(s);
+        }
+        if let Some(b) = obj.get("use_transparency").and_then(JsonVal::as_bool) {
+            cfg.use_transparency = b;
+        }
+        if let Some(arr) = obj.get("window_bounds").and_then(JsonVal::as_array)
+            && arr.len() == 4
+            && let (Some(x), Some(y), Some(w), Some(h)) = (
+                arr[0].as_f64(),
+                arr[1].as_f64(),
+                arr[2].as_f64(),
+                arr[3].as_f64(),
+            )
+        {
+            let wi = w.round() as i32;
+            let hi = h.round() as i32;
+            if wi >= 320 && hi >= 240 {
+                cfg.window_bounds = Some([x.round() as i32, y.round() as i32, wi, hi]);
+            }
         }
         if let Some(b) = obj.get("sync_brightness").and_then(JsonVal::as_bool) {
             cfg.sync_brightness = b;
@@ -856,6 +885,8 @@ mod tests {
         let mut cfg = AppConfig {
             theme: ThemeMode::Dark,
             motion_style: MotionStyle::Calm,
+            use_transparency: false,
+            window_bounds: Some([-1200, 120, 960, 680]),
             sync_brightness: true,
             active_preset: Some(PresetKind::Gaming),
             ..Default::default()
@@ -881,6 +912,8 @@ mod tests {
         let parsed = AppConfig::from_json(&json).expect("parse roundtrip");
         assert_eq!(parsed.theme, ThemeMode::Dark);
         assert_eq!(parsed.motion_style, MotionStyle::Calm);
+        assert!(!parsed.use_transparency);
+        assert_eq!(parsed.window_bounds, Some([-1200, 120, 960, 680]));
         assert!(parsed.sync_brightness);
         assert_eq!(parsed.active_preset, Some(PresetKind::Gaming));
         let pd = parsed.displays.get(r"\\.\DISPLAY1").expect("display");

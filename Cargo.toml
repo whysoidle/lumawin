@@ -1,6 +1,6 @@
 [package]
 name = "lumawin"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 description = "100% pure Rust native Windows 11 System Tray live wallpaper engine & full display controller (DDC/CI, HDR, Refresh Rate, Color LUT, Fluent 2 Airy Glass)"
 
@@ -33,12 +33,15 @@ windows = { version = "0.61", features = [
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
     "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_System_WinRT",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",

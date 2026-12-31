@@ -1,4 +1,4 @@
-//! Per-window graphics resources. Only the non-layered flyout uses a composition
+//! Per-window graphics resources. The main window and non-layered flyout each use a composition
 //! swap chain. A layered click-through HUD or a failed device uses solid pixels.
 use std::{
     cell::{Cell, RefCell},
@@ -30,6 +30,25 @@ struct Composition {
 }
 
 impl Composition {
+    fn bind_buffer(chain: &IDXGISwapChain1, context: &ID2D1DeviceContext) -> Result<()> {
+        unsafe {
+            let buffer: IDXGISurface = chain.GetBuffer(0)?;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                ..Default::default()
+            };
+            let bitmap = context.CreateBitmapFromDxgiSurface(&buffer, Some(&props))?;
+            context.SetTarget(&bitmap);
+            Ok(())
+        }
+    }
+
     fn create(
         hwnd: HWND,
         size: D2D_SIZE_U,
@@ -67,24 +86,12 @@ impl Composition {
                 ..Default::default()
             };
             let chain = parent.CreateSwapChainForComposition(&gpu, &desc, None)?;
-            let buffer: IDXGISurface = chain.GetBuffer(0)?;
             // Use the same factory for geometries and the device context.
             let f: ID2D1Factory1 = factory.cast()?;
             let context = f
                 .CreateDevice(&dxgi)?
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            let props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: desc.Format,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                ..Default::default()
-            };
-            let bitmap = context.CreateBitmapFromDxgiSurface(&buffer, Some(&props))?;
-            context.SetTarget(&bitmap);
+            Self::bind_buffer(&chain, &context)?;
             let device: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
             let target = device.CreateTargetForHwnd(hwnd, true)?;
             let root = device.CreateVisual()?;
@@ -170,6 +177,32 @@ impl Surface {
             linear: RefCell::default(),
             radial: RefCell::default(),
         })
+    }
+
+    /// Reuse the composition target and device throughout live resizing.
+    /// On failure the caller discards the unusable render target.
+    pub fn resize(&self, size: D2D_SIZE_U) -> Result<()> {
+        unsafe {
+            if self.GetPixelSize() == size {
+                return Ok(());
+            }
+            if let Some(c) = &self.composition {
+                let context: ID2D1DeviceContext = self.rt.cast()?;
+                context.SetTarget(None);
+                c.chain.ResizeBuffers(
+                    0,
+                    size.width,
+                    size.height,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )?;
+                Composition::bind_buffer(&c.chain, &context)?;
+                c.device.Commit()?;
+            } else {
+                self.rt.cast::<ID2D1HwndRenderTarget>()?.Resize(&size)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn composed(&self) -> bool {
@@ -373,6 +406,12 @@ mod tests {
                 false,
             )?;
             for dpi in [96., 120., 144., 192.] {
+                let size = D2D_SIZE_U {
+                    width: dpi as u32,
+                    height: 80,
+                };
+                rt.resize(size)?;
+                assert_eq!(rt.GetPixelSize(), size);
                 rt.SetDpi(dpi, dpi);
                 rt.BeginDraw();
                 draw(&rt, &f)?;

@@ -13,6 +13,18 @@ pub const MAX_DT: f32 = 0.05;
 /// Sub-step quantum for stable integration of the spring presets across 30..240+ Hz displays.
 const SPRING_SUBSTEP: f32 = 1.0 / 240.0;
 
+// Section 8.1 Windows 11 Fluent 2 canonical durations (seconds)
+#[allow(dead_code)]
+pub const DURATION_PRESS: f32 = 0.083;
+#[allow(dead_code)]
+pub const DURATION_HOVER: f32 = 0.167;
+#[allow(dead_code)]
+pub const DURATION_PAGE: f32 = 0.250;
+pub const DURATION_FLYOUT_IN: f32 = 0.200;
+pub const DURATION_FLYOUT_OUT: f32 = 0.120;
+pub const DURATION_OSD_IN: f32 = 0.180;
+pub const DURATION_OSD_OUT: f32 = 0.130;
+
 #[inline]
 pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
@@ -28,13 +40,100 @@ pub fn fluent_decelerate(t: f32) -> f32 {
 
 /// Fluent 2 Slow-Out-Fast-In (Exit / Accelerate).
 #[inline]
-#[allow(dead_code)]
 pub fn fluent_accelerate(t: f32) -> f32 {
     let x = t.clamp(0.0, 1.0);
     x * x * x
 }
 
+/// Interruptible linear-progress transition (`0.0..=1.0`) with exact Fluent 2
+/// entrance (`DURATION_FLYOUT_IN`, decelerate) and exit (`DURATION_FLYOUT_OUT`, accelerate).
+#[derive(Debug, Clone, Copy)]
+pub struct TimedTransition {
+    raw: f64,
+    pub target: f32,
+    pub duration_in: f32,
+    pub duration_out: f32,
+}
+
+impl TimedTransition {
+    pub const fn new(initial: f32, duration_in: f32, duration_out: f32) -> Self {
+        let clamped = if initial <= 0.0 {
+            0.0
+        } else if initial >= 1.0 {
+            1.0
+        } else {
+            initial
+        };
+        Self {
+            raw: clamped as f64,
+            target: clamped,
+            duration_in,
+            duration_out,
+        }
+    }
+
+    #[inline]
+    pub fn set_target(&mut self, target: f32) {
+        self.target = target.clamp(0.0, 1.0);
+    }
+
+    #[inline]
+    pub fn snap(&mut self, value: f32) {
+        let v = value.clamp(0.0, 1.0);
+        self.raw = f64::from(v);
+        self.target = v;
+    }
+
+    #[inline]
+    pub fn raw(&self) -> f32 {
+        self.raw as f32
+    }
+
+    /// Eased progress (`0.0..=1.0`): Fast-Out-Slow-In when entering, Slow-Out-Fast-In when exiting.
+    #[inline]
+    pub fn eased(&self) -> f32 {
+        let t = self.raw();
+        if self.target >= 0.5 {
+            fluent_decelerate(t)
+        } else {
+            1.0 - fluent_accelerate(1.0 - t)
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        (self.raw - f64::from(self.target)).abs() > 1e-5
+    }
+
+    pub fn step(&mut self, dt: f32, style: MotionStyle) -> bool {
+        if style == MotionStyle::Off || !self.is_active() {
+            self.snap(self.target);
+            return false;
+        }
+        let target = f64::from(self.target);
+        let dur = if target > self.raw {
+            self.duration_in
+        } else {
+            self.duration_out
+        }
+        .max(0.016);
+        let delta = f64::from(dt.clamp(0.0, MAX_DT) / dur);
+        if target > self.raw {
+            self.raw = (self.raw + delta).min(target);
+        } else {
+            self.raw = (self.raw - delta).max(target);
+        }
+        if !self.is_active() {
+            self.snap(self.target);
+            false
+        } else {
+            true
+        }
+    }
+}
+
 /// Calm ambient breathing pulse (`0.0..=1.0`, ~2.4 s period) for subtle attention cues.
+#[allow(dead_code)]
 #[inline]
 pub fn attention_pulse(elapsed_s: f32) -> f32 {
     let phase = (elapsed_s * std::f32::consts::TAU / 2.4).sin();
@@ -79,6 +178,7 @@ impl Spring {
     }
 
     /// Gentle accent spring (`dampingRatio ~ 0.74`): pointer lift & icon micro-hop.
+    #[allow(dead_code)]
     pub const fn gentle_accent(initial: f32) -> Self {
         Self::new(initial, 260.0, 24.0, 0.001)
     }
@@ -96,6 +196,7 @@ impl Spring {
         self.velocity = 0.0;
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub fn impulse(&mut self, dv: f32, style: MotionStyle) {
         if style == MotionStyle::Fluid {
@@ -429,5 +530,30 @@ mod tests {
             let p = attention_pulse(i as f32 * 0.1);
             assert!((0.0..=1.0).contains(&p));
         }
+    }
+
+    #[test]
+    fn timed_transition_matches_fluent_durations_and_is_interruptible() {
+        let mut tr = TimedTransition::new(0.0, DURATION_FLYOUT_IN, DURATION_FLYOUT_OUT);
+        tr.set_target(1.0);
+        // Halfway in (~100 ms)
+        for _ in 0..12 {
+            tr.step(1.0 / 120.0, MotionStyle::Fluid);
+        }
+        let mid = tr.raw();
+        assert!(mid > 0.4 && mid < 0.6, "mid={mid}");
+        // Reverse mid-flight without jumping
+        tr.set_target(0.0);
+        assert_eq!(tr.raw(), mid);
+        for _ in 0..12 {
+            tr.step(1.0 / 120.0, MotionStyle::Fluid);
+        }
+        assert!(!tr.is_active());
+        assert_eq!(tr.raw(), 0.0);
+
+        // Off snaps immediately
+        tr.set_target(1.0);
+        assert!(!tr.step(0.0, MotionStyle::Off));
+        assert_eq!(tr.raw(), 1.0);
     }
 }

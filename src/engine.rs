@@ -49,6 +49,8 @@ pub struct EngineSnapshot {
     pub is_fullscreen_active: bool,
     pub theme: ThemeMode,
     pub motion_style: MotionStyle,
+    pub use_transparency: bool,
+    pub window_bounds: Option<[i32; 4]>,
     pub sync_brightness: bool,
     pub pause_on_fullscreen: bool,
     pub pause_on_battery: bool,
@@ -280,6 +282,8 @@ impl<B: DisplayBackend> LumaEngine<B> {
             is_fullscreen_active: any_fs,
             theme: self.config.theme,
             motion_style: self.config.motion_style,
+            use_transparency: self.config.use_transparency,
+            window_bounds: self.config.window_bounds,
             sync_brightness: self.config.sync_brightness,
             pause_on_fullscreen: self.config.pause_on_fullscreen,
             pause_on_battery: self.config.pause_on_battery,
@@ -461,6 +465,9 @@ impl<B: DisplayBackend> LumaEngine<B> {
     }
 
     pub fn set_lut(&mut self, display_id: &str, contrast: f32, gain: f32, gamma: f32, warmth: f32) {
+        if self.physical_by_id(display_id).is_none() {
+            return;
+        }
         if let Some(p) = self.config.displays.get_mut(display_id) {
             if ![contrast, gain, gamma, warmth]
                 .iter()
@@ -518,9 +525,14 @@ impl<B: DisplayBackend> LumaEngine<B> {
     }
 
     pub fn set_mode(&mut self, display_id: &str, mode: DisplayMode) -> bool {
+        if self.physical_by_id(display_id).is_none() {
+            return false;
+        }
         let ok = self.backend.set_display_mode(display_id, mode);
         if ok {
+            self.config.active_preset = None;
             self.refresh_displays();
+            self.persist();
         }
         ok
     }
@@ -544,6 +556,9 @@ impl<B: DisplayBackend> LumaEngine<B> {
     }
 
     pub fn make_primary(&mut self, display_id: &str) -> bool {
+        if self.physical_by_id(display_id).is_none() {
+            return false;
+        }
         let ok = self.backend.set_primary_display(display_id);
         if ok {
             self.refresh_displays();
@@ -627,6 +642,9 @@ impl<B: DisplayBackend> LumaEngine<B> {
     }
 
     pub fn set_wallpaper(&mut self, display_id: &str, path: Option<String>) {
+        if self.physical_by_id(display_id).is_none() {
+            return;
+        }
         if let Some(p) = self.config.displays.get_mut(display_id) {
             p.wallpaper_path = path;
         }
@@ -642,6 +660,9 @@ impl<B: DisplayBackend> LumaEngine<B> {
         mute: bool,
         volume: f32,
     ) {
+        if self.physical_by_id(display_id).is_none() {
+            return;
+        }
         if let Some(p) = self.config.displays.get_mut(display_id) {
             if !speed.is_finite() || !volume.is_finite() {
                 return;
@@ -728,6 +749,18 @@ impl<B: DisplayBackend> LumaEngine<B> {
     pub fn set_motion_style(&mut self, motion_style: MotionStyle) {
         self.config.motion_style = motion_style;
         self.persist();
+    }
+
+    pub fn set_use_transparency(&mut self, enabled: bool) {
+        self.config.use_transparency = enabled;
+        self.persist();
+    }
+
+    pub fn set_window_bounds(&mut self, bounds: [i32; 4]) {
+        if self.config.window_bounds != Some(bounds) {
+            self.config.window_bounds = Some(bounds);
+            self.persist();
+        }
     }
 
     pub fn set_launch_at_login(&mut self, enabled: bool) -> bool {
@@ -963,6 +996,41 @@ mod tests {
     }
 
     #[test]
+    fn drag_target_survives_reorder_and_rejects_writes_after_detach() {
+        let mut backend = MockBackend::default();
+        let mut other = backend.displays[0].clone();
+        let target = other.id.clone();
+        let mode = other.current_mode;
+        other.id = "other".into();
+        other.is_primary = false;
+        backend.displays.push(other);
+        let mut eng = LumaEngine::new(backend);
+        eng.config.sync_brightness = false;
+        eng.backend.displays.swap(0, 1);
+        eng.refresh_displays();
+        let untouched = eng.config.displays["other"].clone();
+        eng.set_brightness(&target, 0.27, false);
+        assert_eq!(eng.config.displays[&target].brightness, 0.27);
+        assert_eq!(eng.config.displays["other"], untouched);
+        eng.backend.displays.pop();
+        eng.refresh_displays();
+        eng.config.sync_brightness = true;
+        eng.backend.last_percent.set(None);
+        let saved = eng.config.displays.clone();
+        eng.set_brightness(&target, 0.87, true);
+        eng.set_lut(&target, 0.2, 0.1, 0.4, 0.7);
+        eng.set_wallpaper_options(&target, WallpaperFit::Fill, 1.3, false, 0.9);
+        eng.set_wallpaper(&target, Some("gone.mp4".into()));
+        eng.set_ddc_volume(&target, 31, true);
+        assert!(!eng.set_mode(&target, mode));
+        assert!(!eng.make_primary(&target));
+        assert_eq!(eng.config.displays, saved);
+        assert_eq!(eng.backend.last_percent.get(), None);
+        assert!(eng.backend.last_mode.get().is_none());
+        assert!(eng.last_osd.is_none());
+    }
+
+    #[test]
     fn detached_display_stops_playback_but_keeps_profile() {
         let mut eng = LumaEngine::new(MockBackend::default());
         let id = r"\\.\DISPLAY1";
@@ -998,5 +1066,10 @@ mod tests {
         let mut eng = LumaEngine::new(backend);
         eng.apply_preset(PresetKind::Gaming);
         assert_eq!(eng.backend.last_mode.get().unwrap().refresh_hz, 165);
+        assert_eq!(eng.config.active_preset, Some(PresetKind::Gaming));
+        let mut manual = eng.displays[0].current_mode;
+        manual.refresh_hz = 60;
+        assert!(eng.set_mode(r"\\.\DISPLAY1", manual));
+        assert_eq!(eng.config.active_preset, None);
     }
 }
